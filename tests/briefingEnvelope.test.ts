@@ -124,6 +124,66 @@ test('mid slot：保留午报 sections 的机会/风险与 audio_path', () => {
   assert.equal(envelope.as_of, '2026-11-22T04:10:00.000Z')
 })
 
+test('mid slot：content 带 midday_judgment 时投影 judgment 主因/置信度/关键驱动', () => {
+  const envelope = buildMiddayEnvelope({
+    date: '2026-11-22',
+    report: {
+      content: {
+        display_report: { summary: '午盘缩量。', sections: [], risks: [] },
+        midday_judgment: {
+          schema_version: '1.0',
+          kind: 'midday',
+          trade_date: '2026-11-22',
+          status: 'ok',
+          primary_cause: '量能不足导致冲高回落',
+          confidence: 'low',
+          next_steps: ['观察尾盘量能'],
+          key_drivers: ['量能不足', '高位股分化'],
+          market_view: 'bearish',
+          opportunities: ['低位补涨'],
+          risks: ['高位补跌'],
+          summary: '午盘承压',
+        },
+      },
+    },
+  })
+
+  assert.ok(envelope.judgment)
+  assert.equal(envelope.judgment?.primary_cause, '量能不足导致冲高回落')
+  assert.equal(envelope.judgment?.confidence, 'low')
+  assert.deepEqual(envelope.judgment?.key_drivers, ['量能不足', '高位股分化'])
+  assert.equal(envelope.judgment?.market_view, 'bearish')
+  assert.deepEqual(envelope.judgment?.next_steps, ['观察尾盘量能'])
+})
+
+test('mid slot：无 midday_judgment 时 judgment 为 null', () => {
+  const envelope = buildMiddayEnvelope({
+    date: '2026-11-22',
+    report: {
+      content: {
+        display_report: { summary: '午盘缩量。', sections: [], risks: [] },
+      },
+    },
+  })
+  assert.equal(envelope.judgment, null)
+})
+
+test('pre/post slot：judgment 恒为 null', () => {
+  const morning = buildBriefEnvelope({
+    slot: 'pre',
+    date: '2026-11-22',
+    brief: { content: makeBriefContent('morning') },
+  })
+  assert.equal(morning.judgment, null)
+
+  const evening = buildBriefEnvelope({
+    slot: 'post',
+    date: '2026-11-22',
+    brief: { content: makeBriefContent('evening') },
+  })
+  assert.equal(evening.judgment, null)
+})
+
 function eveningBriefContent(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     schema_version: 'brief.v1',

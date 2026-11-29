@@ -1,5 +1,17 @@
 # Changelog — aistock-app-api
 
+## [master] 2026-11-29 — 午报 briefing 信封透出 midday_judgment（C13）
+
+### 新增
+
+- `src/core/routes/briefingEnvelope.ts`：新增 `BriefingJudgment` 与信封 `judgment` 字段；午报从 `content.midday_judgment` 投影（主因/置信度/关键驱动，可选 market_view/next_steps/opportunities/risks），晨报/晚报恒为 `null`；`mapMiddayJudgment` 对非对象/缺字段降级，不抛错。
+
+### 测试
+
+- `tests/briefingEnvelope.test.ts` 新增 3 例（午报有/无 judgment、晨晚报 null）；9 passed；`npm run build` 通过。
+
+---
+
 ## [master] 2026-11-27 — 归档并删除未上线 brain 归档原型
 
 ### 清理

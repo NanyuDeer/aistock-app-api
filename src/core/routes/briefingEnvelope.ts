@@ -74,6 +74,17 @@ export interface BriefingEveningExtras {
     }
 }
 
+/** 结构化判断（当前仅午报产出；晨/晚报为 null）。 */
+export interface BriefingJudgment {
+    primary_cause: string | null
+    confidence: string
+    key_drivers: string[]
+    market_view?: string
+    next_steps?: string[]
+    opportunities?: string[]
+    risks?: string[]
+}
+
 export interface BriefingEnvelope {
     schema_version: 'briefing.v1'
     report_type: BriefingReportType
@@ -86,6 +97,8 @@ export interface BriefingEnvelope {
     judgment_ids: string[]
     /** 仅晚报（post）有值；晨报/午报为 null。 */
     evening_extras: BriefingEveningExtras | null
+    /** 结构化判断：午报投影 midday_judgment，晨/晚报为 null。 */
+    judgment: BriefingJudgment | null
 }
 
 export interface BriefingReportRow {
@@ -138,6 +151,33 @@ function nonEmptyString(value: unknown): string | null {
 
 function stringArray(value: unknown): string[] {
     return (asArray(value) ?? []).filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+}
+
+/** 可选字符串数组：缺失/非数组时不下发该字段。 */
+function optionalStringArray(value: unknown): string[] | undefined {
+    return Array.isArray(value) ? stringArray(value) : undefined
+}
+
+/**
+ * 午报结构化判断投影（只读）。
+ * 非对象 → null；primary_cause 缺失时仍返回结构（前端按 null 展示），
+ * 但 confidence 缺失回退 medium，保证结构稳定。
+ */
+export function mapMiddayJudgment(value: unknown): BriefingJudgment | null {
+    const record = asRecord(value)
+    if (!record) return null
+    const nextSteps = optionalStringArray(record.next_steps)
+    const opportunities = optionalStringArray(record.opportunities)
+    const risks = optionalStringArray(record.risks)
+    return {
+        primary_cause: nonEmptyString(record.primary_cause),
+        confidence: nonEmptyString(record.confidence) ?? 'medium',
+        key_drivers: stringArray(record.key_drivers),
+        ...(nonEmptyString(record.market_view) ? { market_view: nonEmptyString(record.market_view) as string } : {}),
+        ...(nextSteps ? { next_steps: nextSteps } : {}),
+        ...(opportunities ? { opportunities } : {}),
+        ...(risks ? { risks } : {}),
+    }
 }
 
 function resolveAsOf(content: Record<string, unknown>, row: BriefingReportRow, date: string): string {
@@ -318,6 +358,7 @@ export function buildBriefEnvelope(input: BriefEnvelopeInput): BriefingEnvelope 
         audio_path: nonEmptyString(broadcastContent?.audio_path),
         judgment_ids: [],
         evening_extras: input.slot === 'post' ? buildEveningExtras(content, input.review) : null,
+        judgment: null,
     }
 }
 
@@ -367,5 +408,6 @@ export function buildMiddayEnvelope(input: MiddayEnvelopeInput): BriefingEnvelop
         audio_path: nonEmptyString(content.audio_path),
         judgment_ids: [],
         evening_extras: null,
+        judgment: mapMiddayJudgment(content.midday_judgment),
     }
 }
