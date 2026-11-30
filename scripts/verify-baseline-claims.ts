@@ -175,21 +175,46 @@ interface VerifiedRow {
     inIqr: boolean;
     probUp: number;
     p50: number;
+    /** 格子标签：dim{bucket}/{caliber}/h{horizon}；来源不可追溯时为「未标注」 */
+    cell: string;
 }
 
-function summarize(rows: VerifiedRow[]): string {
+/** 从 claim 的 source_ref 还原格子标签，用于分组对照 */
+function cellLabel(sourceRef: string | null): string {
+    const ref = parseSourceRef(sourceRef);
+    if (!ref) return '未标注';
+    return `${ref.dim}${ref.bucket}/${ref.caliber}/h${ref.horizon}`;
+}
+
+/**
+ * 汇总一段样本。
+ *
+ * `withClaimed` 只在**所有行的声称值相同**时传 true —— 账本扩面后同一天可能有多条
+ * 不同格子的 claim，它们的 prob_up 各不相同，拿第一条当"声称"会误导。
+ */
+function summarize(rows: VerifiedRow[], withClaimed: boolean): string {
     const n = rows.length;
     if (n === 0) return '  （无已了结样本）';
     const up = rows.filter((r) => r.isUp).length;
     const iqr = rows.filter((r) => r.inIqr).length;
-    const median = [...rows.map((r) => r.actual)].sort((a, b) => a - b)[Math.floor(n / 2)];
-    const claimed = rows[0].p50;
-    const claimedUp = rows[0].probUp;
+    const sorted = [...rows.map((r) => r.actual)].sort((a, b) => a - b);
+    const median = sorted[Math.floor(n / 2)];
+    const dirLine = `  方向 ${up}/${n} = ${((up / n) * 100).toFixed(1)}%`;
+    const iqrLine = `  区间 ${iqr}/${n} = ${((iqr / n) * 100).toFixed(1)}%   理论 50%`;
+    const magLine = `  幅度 实际中位数 ${(median * 100).toFixed(2)}%`;
+    if (!withClaimed) {
+        return [dirLine, iqrLine, magLine].join('\n');
+    }
     return [
-        `  方向 ${up}/${n} = ${((up / n) * 100).toFixed(1)}%   声称 ${(claimedUp * 100).toFixed(1)}%`,
-        `  区间 ${iqr}/${n} = ${((iqr / n) * 100).toFixed(1)}%   理论 50%`,
-        `  幅度 实际中位数 ${(median * 100).toFixed(2)}%   声称 ${(claimed * 100).toFixed(2)}%`,
+        `${dirLine}   声称 ${(rows[0].probUp * 100).toFixed(1)}%`,
+        iqrLine,
+        `${magLine}   声称 ${(rows[0].p50 * 100).toFixed(2)}%`,
     ].join('\n');
+}
+
+/** 一组行的声称值是否一致（用于决定能不能把「声称」并到汇总行里） */
+function sameClaim(rows: VerifiedRow[]): boolean {
+    return new Set(rows.map((r) => r.probUp)).size <= 1;
 }
 
 async function report(): Promise<void> {
@@ -197,7 +222,7 @@ async function report(): Promise<void> {
     const idx = new Map(dates.map((d, i) => [d, i]));
     const r = await pool.query(
         `SELECT v.claim_id, v.actual_ret, v.is_up, v.in_iqr, v.claimed_p50, v.claimed_prob_up,
-                v.horizon_days, c.as_of::date::text AS as_of
+                v.horizon_days, c.as_of::date::text AS as_of, c.source_ref
            FROM claim_verification v JOIN claim_ledger c ON c.claim_id = v.claim_id
           ORDER BY c.as_of`,
     );
@@ -211,21 +236,44 @@ async function report(): Promise<void> {
         inIqr: Boolean(x.in_iqr),
         probUp: Number(x.claimed_prob_up),
         p50: Number(x.claimed_p50),
+        cell: cellLabel(x.source_ref),
     }));
 
     console.log(`已了结 ${rows.length} 条`);
-    console.log('原始（全部已了结）：');
-    console.log(summarize(rows));
+
+    const groups = new Map<string, VerifiedRow[]>();
+    for (const row of rows) {
+        const list = groups.get(row.cell) ?? [];
+        list.push(row);
+        groups.set(row.cell, list);
+    }
+
+    if (groups.size > 1) {
+        console.log(`按格子（${groups.size} 个；同格子的声称值相同，可各自对照）：`);
+        for (const [cell, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+            const up = list.filter((x) => x.isUp).length;
+            const iqr = list.filter((x) => x.inIqr).length;
+            console.log(
+                `  ${cell.padEnd(26)} n=${String(list.length).padStart(3)}` +
+                `  方向 ${up}/${list.length}  区间 ${iqr}/${list.length}` +
+                `  声称 ${(list[0].probUp * 100).toFixed(1)}%`,
+            );
+        }
+        console.log('合并（不同格子的声称值不同，只作总览，不可直接对照）：');
+    } else {
+        console.log('原始（全部已了结）：');
+    }
+    console.log(summarize(rows, sameClaim(rows)));
 
     const flat = selectNonOverlapping(rows.filter((x) => x.asOfIdx >= 0));
     console.log(`去重叠后（按窗口分期取首条）：${flat.length} 条`);
-    console.log(summarize(flat));
+    console.log(summarize(flat, sameClaim(flat)));
 
     // 样本量守则（spec §8）：< 10 条不下任何结论
     if (rows.length < 10) {
         console.log('\n样本不足 10 条，不给任何结论。逐条明细：');
         for (const x of rows) {
-            console.log(`  ${x.asOf}  实际 ${(x.actual * 100).toFixed(2)}%  方向${x.isUp ? '✓' : '✗'}  区间${x.inIqr ? '✓' : '✗'}`);
+            console.log(`  ${x.asOf}  ${x.cell.padEnd(24)}  实际 ${(x.actual * 100).toFixed(2)}%  方向${x.isUp ? '✓' : '✗'}  区间${x.inIqr ? '✓' : '✗'}`);
         }
     } else {
         console.log('\n（≥10 条：可在报告对外时引用命中率，但须同时标注条数与置信区间）');
