@@ -1456,16 +1456,24 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
             : []
         // MarketBreadth 只有 advance_count/total_count，在此现算 advance_ratio（防除零）
         // 关闭宽度时显式返回 null，不伪造「0 家上涨」。
-        let breadthData: { advance_ratio: number | null; avg_change_pct: number | null } | null = null
+        // total_amount_yuan：全市场成交额（元），供节奏盘中量能判定（2026-11-30 spec §5.4.3）。
+        // 缺失给 null，不伪造 0——agent 侧据此判定「不可用」而非「未放量」。
+        let breadthData: {
+            advance_ratio: number | null
+            avg_change_pct: number | null
+            total_amount_yuan: number | null
+        } | null = null
         if (includeBreadth) {
             const breadthRaw = breadth.status === 'fulfilled' && breadth.value && typeof breadth.value === 'object'
-                ? ((breadth.value as { breadth?: { advance_count?: number; total_count?: number; avg_change_pct?: number } }).breadth ?? {})
+                ? ((breadth.value as { breadth?: { advance_count?: number; total_count?: number; avg_change_pct?: number; total_amount_yuan?: number } }).breadth ?? {})
                 : {}
             const advanceN = Number(breadthRaw.advance_count ?? 0)
             const totalN = Number(breadthRaw.total_count ?? 0)
             breadthData = {
                 advance_ratio: totalN > 0 ? advanceN / totalN : null,
                 avg_change_pct: breadthRaw.avg_change_pct ?? null,
+                total_amount_yuan:
+                    typeof breadthRaw.total_amount_yuan === 'number' ? breadthRaw.total_amount_yuan : null,
             }
         }
         const gainerRows = gainers.status === 'fulfilled' ? gainers.value.map(TencentSnapshotService.toSectorFact) : []
