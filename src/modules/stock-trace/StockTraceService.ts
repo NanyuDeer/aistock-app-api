@@ -112,6 +112,19 @@ function buildTriggerEvent(row: EventRow, revision: RevisionRow, fact: PriceFact
  * E-3 加固（2026-08-14）：占位/缺失 token 不发请求（对齐 StockTraceTriggerService
  * 语义，避免 Python 侧 403 徒增无效请求）；显式 5s 超时防悬空。
  * 2026-08-21：内置最多 2 次指数退避重试（500ms→2s），仍失败仅告警不抛异常。 */
+/** 归一交易日为 `YYYY-MM-DD`。
+ *
+ * pg `DATE` 列经 node-postgres 解析成**本地午夜**的 JS Date，直接 JSON 序列化会变成
+ * UTC ISO（上海 11-30 00:00 → "2026-11-29T16:00:00.000Z"），agent 侧会拼出非法
+ * dateFrom 并丢掉当日东财证据。故这里按本地年月日取值，不用 toISOString。
+ */
+function toDateOnly(value: string | Date): string {
+    if (typeof value === 'string') return value.slice(0, 10);
+    const month = String(value.getMonth() + 1).padStart(2, '0');
+    const day = String(value.getDate()).padStart(2, '0');
+    return `${value.getFullYear()}-${month}-${day}`;
+}
+
 export async function triggerEventScrape(
     event: EventRow,
     options: { retryDelaysMs?: number[] } = {},
@@ -135,7 +148,7 @@ export async function triggerEventScrape(
                     scrape_mode: 'event_triggered',
                     event: {
                         symbol: event.symbol,
-                        score_date: event.trading_date,
+                        score_date: toDateOnly(event.trading_date),
                         windowStartAt: event.window_start_at,
                         windowEndAt: event.window_end_at,
                     },

@@ -38,6 +38,33 @@ describe('triggerEventScrape (P0-3)', () => {
         assert.equal((captured.init.headers as Record<string, string>)['X-Internal-Token'], 'tok');
     });
 
+    it('normalizes pg DATE (JS Date at local midnight) to date-only score_date', async () => {
+        // 生产事故：修订路径的 eventRow 来自 DB SELECT，trading_date 是 pg DATE →
+        // node-postgres 解析成本地午夜的 JS Date → JSON.stringify 变成
+        // "2026-11-29T16:00:00.000Z"，agent 侧拼出非法 dateFrom（502）并丢掉东财证据。
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const calls: Array<{ body: string }> = [];
+        mock.method(global, 'fetch', async (_url: string | URL | Request, init?: RequestInit) => {
+            calls.push({ body: String(init?.body ?? '') });
+            return { ok: true } as Response;
+        });
+
+        await triggerEventScrape({
+            event_id: 'e4', symbol: '600000', stock_name: '浦发银行',
+            // 上海本地 2026-11-30 00:00 = UTC 2026-11-29T16:00:00.000Z
+            trading_date: new Date(2026, 10, 30) as unknown as string,
+            direction: 'up' as never,
+            first_triggered_at: new Date(), window_start_at: new Date(),
+            window_end_at: new Date(), current_trigger_revision: 1,
+            current_severity: 'high' as never, recovery_started_at: null,
+        });
+
+        assert.equal(calls.length, 1, 'fetch not called');
+        const body = JSON.parse(calls[0]!.body);
+        assert.equal(body.event.score_date, '2026-11-30');
+    });
+
     it('no-ops when base url unset', async () => {
         let called = false;
         mock.method(global, 'fetch', async () => { called = true; return { ok: true } as Response; });
