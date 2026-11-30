@@ -43,6 +43,26 @@ interface RevisionRow {
 
 const EVENT_SCRAPE_RETRY_DELAYS_MS = [500, 2000]; // 指数退避：500ms → 2s
 
+/** 事件抓取去重窗口（2026-11-30 抓取风暴治理）。
+ *
+ * 背景：每个 revision 都触发一次「全天东财事件全量拉取 + 整日 JSONB 重写」，
+ * 2026-11-30 实测单日 211 次触发 / 50 只股票，而抓取结果只取决于
+ * (symbol, 交易日) —— 同键重复抓取是纯浪费。
+ *
+ * 默认 60 分钟：与调度抓取（10:00-14:00 每小时 + 15:05 全量）的粒度对齐；
+ * 严重度升到更高等级时立即绕过（重要异动需要最新证据）。
+ * 显式设为 0 关闭去重（测试/排障）。
+ */
+const EVENT_SCRAPE_DEDUPE_TTL_MS = Number(
+    process.env.EVENT_SCRAPE_DEDUPE_TTL_MS || 60 * 60 * 1000,
+);
+const EVENT_SCRAPE_SEVERITY_RANK: Record<string, number> = { medium: 1, high: 2, critical: 3 };
+
+/** (symbol|score_date) → 最近一次成功抓取时间与当时的严重度 */
+const eventScrapeDedupe = new Map<string, { at: number; severityRank: number }>();
+/** 正在抓取的键：同键并发合并，避免重复请求 */
+const eventScrapeInFlight = new Set<string>();
+
 /** visible_only 过滤前置两条谓词（2026-10-07 计划 Task 1）：
  * ① 排除"不可归因"：无有效 artifact 且当前修订最新 result rejected/failed。
  *    **必须带 a.event_id IS NULL 守卫**：SQL 的 CASE "有 artifact → completed" 优先于 unavailable，
@@ -127,41 +147,74 @@ function toDateOnly(value: string | Date): string {
 
 export async function triggerEventScrape(
     event: EventRow,
-    options: { retryDelaysMs?: number[] } = {},
+    options: { retryDelaysMs?: number[]; dedupeTtlMs?: number } = {},
 ): Promise<void> {
     const baseUrl = (process.env.AGENT_PY_URL || process.env.PYTHON_AGENT_URL || '').replace(/\/+$/, '');
     if (!baseUrl) return;
     const token = process.env.INTERNAL_API_TOKEN || '';
     if (!token || token === 'change-me-in-production') return;
+
+    const scoreDate = toDateOnly(event.trading_date);
+    const dedupeKey = `${event.symbol}|${scoreDate}`;
+    const ttlMs = options.dedupeTtlMs ?? EVENT_SCRAPE_DEDUPE_TTL_MS;
+    const severityRank = EVENT_SCRAPE_SEVERITY_RANK[String(event.current_severity || '').toLowerCase()] ?? 0;
+
+    if (ttlMs > 0) {
+        if (eventScrapeInFlight.has(dedupeKey)) {
+            console.log(`[StockTrace] event scrape deduped: ${dedupeKey} (in_flight)`);
+            return;
+        }
+        const previous = eventScrapeDedupe.get(dedupeKey);
+        if (previous && Date.now() - previous.at < ttlMs && severityRank <= previous.severityRank) {
+            console.log(`[StockTrace] event scrape deduped: ${dedupeKey} (ttl=${ttlMs}ms)`);
+            return;
+        }
+        if (previous && severityRank > previous.severityRank) {
+            console.log(
+                `[StockTrace] event scrape dedupe bypass: ${dedupeKey} ` +
+                `severity ${previous.severityRank}->${severityRank}`,
+            );
+        }
+    }
+
     const delays = options.retryDelaysMs ?? EVENT_SCRAPE_RETRY_DELAYS_MS;
     let lastError: unknown = null;
-    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
-        try {
-            const response = await fetch(`${baseUrl}/api/agent/briefing/event-scrape/trigger`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Internal-Token': token,
-                },
-                signal: AbortSignal.timeout(5000),
-                body: JSON.stringify({
-                    scrape_mode: 'event_triggered',
-                    event: {
-                        symbol: event.symbol,
-                        score_date: toDateOnly(event.trading_date),
-                        windowStartAt: event.window_start_at,
-                        windowEndAt: event.window_end_at,
+    if (ttlMs > 0) eventScrapeInFlight.add(dedupeKey);
+    try {
+        for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+            try {
+                const response = await fetch(`${baseUrl}/api/agent/briefing/event-scrape/trigger`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Internal-Token': token,
                     },
-                }),
-            });
-            if (response.ok) return;
-            lastError = new Error(`event scrape HTTP ${response.status}`);
-        } catch (error: unknown) {
-            lastError = error;
+                    signal: AbortSignal.timeout(5000),
+                    body: JSON.stringify({
+                        scrape_mode: 'event_triggered',
+                        event: {
+                            symbol: event.symbol,
+                            score_date: scoreDate,
+                            windowStartAt: event.window_start_at,
+                            windowEndAt: event.window_end_at,
+                        },
+                    }),
+                });
+                if (response.ok) {
+                    // 仅成功才占用去重窗口；失败下次仍会重试
+                    if (ttlMs > 0) eventScrapeDedupe.set(dedupeKey, { at: Date.now(), severityRank });
+                    return;
+                }
+                lastError = new Error(`event scrape HTTP ${response.status}`);
+            } catch (error: unknown) {
+                lastError = error;
+            }
+            if (attempt < delays.length) {
+                await new Promise((resolve) => setTimeout(resolve, delays[attempt] as number));
+            }
         }
-        if (attempt < delays.length) {
-            await new Promise((resolve) => setTimeout(resolve, delays[attempt] as number));
-        }
+    } finally {
+        if (ttlMs > 0) eventScrapeInFlight.delete(dedupeKey);
     }
     // 仍失败：告警日志，不阻断 stock_trace 主流程（快照采集有缺库降级路径兜底）
     console.error('[StockTrace] event scrape trigger failed after retries:', lastError instanceof Error ? lastError.message : String(lastError));

@@ -2,6 +2,19 @@
 
 This module owns event-scoped stock-movement trace facts, snapshots, jobs, validated results, and artifacts.
 
+### 2026-11-30 修复：事件抓取触发风暴（同 symbol+交易日 去重）
+
+- **现象**：每个 revision 都调用一次 `triggerEventScrape`，而该调用在 agent 侧会「全天东财事件全量拉取 + 整日 JSONB 重写」。2026-11-30 实测 **211 次触发 / 114 事件 / 50 只股票**，单股最多 12 次。
+- **根因**：抓取结果只取决于 `(symbol, 交易日)`（`scrape_event_triggered` 先拉全天再做 symbol 过滤），与 revision 序号无关 → 同键重复抓取是纯浪费。
+- **修复**：`triggerEventScrape` 增加进程内去重窗口（键 `symbol|score_date`）：
+  - 默认 TTL **60 分钟**（`EVENT_SCRAPE_DEDUPE_TTL_MS` 可覆盖，设 0 关闭）——与调度抓取（`event_scrape_intraday` 10:00-14:00 每小时 + `event_scrape_close` 15:05 全量）的粒度对齐；
+  - **严重度升到更高等级**（medium→high→critical）时立即绕过，保证重要异动拿到最新证据；
+  - 同键并发用 in-flight 集合合并；**仅成功才占用窗口**，失败下次仍会重试；
+  - 去重与绕过均打日志（`event scrape deduped` / `dedupe bypass`）。
+- **预计效果**（按当日 revision 时间分布测算）：211 → ~114 次（-46%），东财拉取与整日 JSONB 重写同步下降。
+- 测试：`__tests__/eventScrapeTrigger.spec.ts` 新增「去重窗口」6 例（同键合并 / 不同 symbol / 不同交易日 / 严重度升级绕过 / TTL 过期 / 失败不占窗口）；原有用例显式传 `dedupeTtlMs: 0` 保持隔离。
+
+
 ### 2026-10-17 收紧：板块选择排除宽基 + 按具体度排序
 
 - **问题**：`collectSectorSources` 按 `sector_name` 字母序 `LIMIT 3`，江淮汽车拿到的是「上证180成份股 / 低空经济 / DeepSeek概念」，既无法解释个股异动，又让 `sector_news` 召回大量成分股公告与宏观新闻。
