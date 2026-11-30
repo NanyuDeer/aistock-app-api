@@ -92,6 +92,8 @@ test('基线一条一段话，不做综合分', () => {
     assert.equal(item.cell, 'limit0/ew_all/h20');
     assert.equal(item.text, '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%');
     assert.equal(item.n_eff, 109);
+    // 区间图要数字，不能只给文案
+    assert.deepEqual([item.p25, item.p50, item.p75, item.prob_up], [-0.0258, 0.0141, 0.0578, 0.6004]);
 });
 
 test('缺输入不阻断，但必须进 degraded 并在约束里说明', () => {

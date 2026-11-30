@@ -47,6 +47,11 @@ export interface BaselineItem {
     cell: string;
     text: string;
     n_eff: number;
+    /** 数值字段供前端画区间图（文案可以概括，图不能） */
+    p25: number;
+    p50: number;
+    p75: number;
+    prob_up: number;
 }
 
 export interface MarketInsightPayload {
@@ -119,6 +124,10 @@ export function buildBaselineItem(cell: FrdCell): BaselineItem {
         cell: `${cell.dim}${cell.bucket}/${cell.caliber}/h${cell.horizon}`,
         text: `${dim}${bucket}下，${cell.horizon} 日${caliber}中位数 ${pct(cell.p50, 2)}，P(涨) ${ratio(cell.probUp)}`,
         n_eff: cell.nEff,
+        p25: cell.p25,
+        p50: cell.p50,
+        p75: cell.p75,
+        prob_up: cell.probUp,
     };
 }
 
