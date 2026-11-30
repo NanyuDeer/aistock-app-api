@@ -18,6 +18,8 @@ import { selectCells, type FrdCell } from '../src/modules/insight/claimEmission'
 import {
     buildBaselineItem,
     buildInsight,
+    classifyRegime,
+    type PrevBuckets,
     type PurgeFacts,
     type RarityFacts,
     type StateFacts,
@@ -107,6 +109,42 @@ async function loadPurge(date: string): Promise<PurgeFacts | null> {
     };
 }
 
+interface HistoryRow { breadth: number | null; margin: number | null }
+
+/** 取最近 60 个交易日（升序），用于算局面持续天数与一周前对比 */
+async function loadHistory(date: string): Promise<HistoryRow[]> {
+    const r = await pool.query(
+        `SELECT bucket_breadth, bucket_margin
+           FROM state_daily WHERE trade_date <= $1::date
+          ORDER BY trade_date DESC LIMIT 60`,
+        [date],
+    );
+    return r.rows.reverse().map((x) => ({
+        breadth: x.bucket_breadth === null || x.bucket_breadth === undefined ? null : Number(x.bucket_breadth),
+        margin: x.bucket_margin === null || x.bucket_margin === undefined ? null : Number(x.bucket_margin),
+    }));
+}
+
+/** 当前局面连续了多少个交易日（含今天） */
+export function regimeStreak(history: HistoryRow[]): number {
+    if (history.length === 0) return 0;
+    const last = history[history.length - 1];
+    const current = classifyRegime(last.breadth, last.margin).id;
+    let days = 0;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        if (classifyRegime(history[i].breadth, history[i].margin).id !== current) break;
+        days += 1;
+    }
+    return days;
+}
+
+/** 5 个交易日前的档位；不足 6 天返回 null */
+function prevOf(history: HistoryRow[], back = 5): PrevBuckets | null {
+    const i = history.length - 1 - back;
+    if (i < 0) return null;
+    return { breadth: history[i].breadth, margin: history[i].margin };
+}
+
 async function loadCells(specVersion: string): Promise<FrdCell[]> {
     const r = await pool.query(
         `SELECT dim, bucket, horizon, caliber, status, n_eff,
@@ -154,16 +192,23 @@ async function main(): Promise<void> {
     const state = await loadState(date as string);
     if (!state) throw new Error(`${date} 的 state_daily 不存在，先跑状态构建`);
 
-    const [rarity, purge, cells] = await Promise.all([
+    const [rarity, purge, cells, history] = await Promise.all([
         loadRarity(date as string),
         loadPurge(date as string),
         loadCells(state.specVersion),
+        loadHistory(date as string),
     ]);
 
     const baseline = selectCells(cells, state.buckets, HORIZON_DAYS).map(buildBaselineItem);
-    const insight = buildInsight({ state, rarity, purge, baseline });
+    const insight = buildInsight({
+        state, rarity, purge, baseline,
+        regimeDays: regimeStreak(history),
+        prev: prevOf(history),
+    });
 
-    console.log(`[研判] ${insight.date}  ${insight.position.summary}`);
+    console.log(`[研判] ${insight.date}  ${insight.regime.label}（第 ${insight.regime.days} 天）  ${insight.position.summary}`);
+    if (insight.shift) console.log(`[研判] ${insight.shift}`);
+    if (insight.conflict) console.log(`[研判] ⚠ ${insight.conflict}`);
     console.log(`[研判] 基线 ${insight.baseline.length} 条，缺失 ${insight.degraded.length ? insight.degraded.join('/') : '无'}`);
 
     if (dry) {
