@@ -123,7 +123,7 @@ describe('triggerEventScrape (P0-3)', () => {
             first_triggered_at: new Date(), window_start_at: new Date(),
             window_end_at: new Date(), current_trigger_revision: 1,
             current_severity: 'high' as never, recovery_started_at: null,
-        });
+        }, { dedupeTtlMs: 0 });
 
         assert.equal(calls.length, 1);
         assert.ok(calls[0]!.init.signal instanceof AbortSignal, '应携带超时信号');
@@ -147,7 +147,7 @@ describe('triggerEventScrape (P0-3)', () => {
             first_triggered_at: new Date(), window_start_at: new Date(),
             window_end_at: new Date(), current_trigger_revision: 1,
             current_severity: 'high' as never, recovery_started_at: null,
-        }, { retryDelaysMs: [0, 0] });
+        }, { retryDelaysMs: [0, 0], dedupeTtlMs: 0 });
 
         assert.equal(calls.length, 3, '失败应重试 2 次');
     });
@@ -163,6 +163,109 @@ describe('triggerEventScrape (P0-3)', () => {
             first_triggered_at: new Date(), window_start_at: new Date(),
             window_end_at: new Date(), current_trigger_revision: 1,
             current_severity: 'high' as never, recovery_started_at: null,
-        }, { retryDelaysMs: [0, 0] }));
+        }, { retryDelaysMs: [0, 0], dedupeTtlMs: 0 }));
+    });
+});
+
+// 事件抓取风暴治理（2026-11-30）：同一 symbol+交易日 在窗口内只抓一次。
+// 背景：每个 revision 都触发一次「全天东财事件全量拉取 + 整日 JSONB 重写」，
+// 实测 2026-11-30 单日 211 次触发 / 50 只股票。
+describe('triggerEventScrape 去重窗口', () => {
+    afterEach(() => {
+        mock.restoreAll();
+        delete process.env.AGENT_PY_URL;
+        delete process.env.INTERNAL_API_TOKEN;
+        delete process.env.EVENT_SCRAPE_DEDUPE_TTL_MS;
+    });
+
+    function baseEvent(overrides: Record<string, unknown> = {}) {
+        return {
+            event_id: 'dup-1', symbol: '600100', stock_name: '测试股',
+            trading_date: '2026-08-12', direction: 'up' as never,
+            first_triggered_at: new Date(), window_start_at: new Date(),
+            window_end_at: new Date(), current_trigger_revision: 1,
+            current_severity: 'high' as never, recovery_started_at: null,
+            ...overrides,
+        } as Parameters<typeof triggerEventScrape>[0];
+    }
+
+    function spyFetch(): { count: () => number } {
+        let count = 0;
+        mock.method(global, 'fetch', async () => {
+            count += 1;
+            return { ok: true } as Response;
+        });
+        return { count: () => count };
+    }
+
+    it('同 symbol + 同交易日：窗口内第二次不再请求', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const fetchSpy = spyFetch();
+
+        await triggerEventScrape(baseEvent());
+        await triggerEventScrape(baseEvent({ event_id: 'dup-2', current_trigger_revision: 2 }));
+
+        assert.equal(fetchSpy.count(), 1, '窗口内重复触发应被合并');
+    });
+
+    it('不同 symbol 各自抓取', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const fetchSpy = spyFetch();
+
+        await triggerEventScrape(baseEvent({ symbol: '600101' }));
+        await triggerEventScrape(baseEvent({ symbol: '600102' }));
+
+        assert.equal(fetchSpy.count(), 2);
+    });
+
+    it('同 symbol 不同交易日各自抓取', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const fetchSpy = spyFetch();
+
+        await triggerEventScrape(baseEvent({ symbol: '600103', trading_date: '2026-08-12' }));
+        await triggerEventScrape(baseEvent({ symbol: '600103', trading_date: '2026-08-13' }));
+
+        assert.equal(fetchSpy.count(), 2);
+    });
+
+    it('严重度升到更高等级时绕过窗口补抓', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const fetchSpy = spyFetch();
+
+        await triggerEventScrape(baseEvent({ symbol: '600104', current_severity: 'high' as never }));
+        await triggerEventScrape(baseEvent({ symbol: '600104', current_severity: 'critical' as never }));
+
+        assert.equal(fetchSpy.count(), 2, 'critical 升级应绕过去重');
+    });
+
+    it('窗口过期后重新抓取', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        const fetchSpy = spyFetch();
+
+        await triggerEventScrape(baseEvent({ symbol: '600105' }), { dedupeTtlMs: 10 });
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        await triggerEventScrape(baseEvent({ symbol: '600105' }), { dedupeTtlMs: 10 });
+
+        assert.equal(fetchSpy.count(), 2);
+    });
+
+    it('抓取失败不占用窗口，下次仍会重试', async () => {
+        process.env.AGENT_PY_URL = 'http://agent:8080';
+        process.env.INTERNAL_API_TOKEN = 'tok';
+        let count = 0;
+        mock.method(global, 'fetch', async () => {
+            count += 1;
+            return count <= 3 ? ({ ok: false, status: 502 } as Response) : ({ ok: true } as Response);
+        });
+
+        await triggerEventScrape(baseEvent({ symbol: '600106' }), { retryDelaysMs: [0, 0] });
+        await triggerEventScrape(baseEvent({ symbol: '600106' }), { retryDelaysMs: [0, 0] });
+
+        assert.equal(count, 4, '失败不应记录成功窗口（3 次失败 + 1 次成功）');
     });
 });

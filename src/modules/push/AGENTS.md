@@ -3,6 +3,19 @@
 ## 功能
 微信模板消息推送、飞书卡片推送、龙头股/机构调研推荐推送、市场事件重磅推送。
 
+## 2026-11-30 修复：market_event 推送失败噪音 + 脏 openid 过滤
+
+- **现象**：单日 2 条 `market_event`，每条 11 人成功 / **37 人失败**（40003 invalid openid 23 人、43004 require subscribe 14 人），且每个失败 openid 打一行日志（日志 148 行）→ 观感为「555 条失败」。
+- **修复**：
+  - 新增 `classifyWechatFailure()`（导出）：把 40003 归 `invalid_openid`、43004 归 `require_subscribe`、其余归 `other`；
+  - `dispatchMarketEventPush` 不再逐 openid 打失败日志，循环结束只打一条 `dispatch done` 汇总（含 `reasons` 分类计数）；明细仍逐条落 `wechat_push_logs`；
+  - `PushResult` 新增可选 `errcode_counts`（加性字段）；
+  - `getAllWechatOpenids()` 排除**近 7 天**返回过 40003 的 openid（这类 openid 不属于本公众号，重试永远失败）；7 天窗口让重新授权/关注后自动恢复。实测当日排除 23 个脏 openid，剩余 35 个。
+- **未修（产品侧）**：43004 是用户未关注公众号，模板消息无法送达，只能引导关注/改用订阅消息。
+- 配置提醒：`WECHAT_TEMPLATE_MARKET_EVENT` 未配置时回退 `WECHAT_TEMPLATE_ID`，需确认模板归属。
+- 测试：`__tests__/wechatPushFailure.spec.ts`（分类 3 例 + SQL 过滤断言 + 汇总日志/计数 2 例）。
+
+
 ## 对外接口（路由）
 - `GET /api/potential-stocks/push-history` — 推送历史
 - `GET /api/potential-stocks/push-ranking` — 推送排名

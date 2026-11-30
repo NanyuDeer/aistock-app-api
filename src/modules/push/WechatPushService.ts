@@ -54,6 +54,23 @@ export interface PushResult {
     skipped: number;
     failed: number;
     logs: PushLogItem[];
+    /** 失败按原因归类的计数（市场事件推送填充；未填充时缺省 undefined） */
+    errcode_counts?: Record<string, number>;
+}
+
+/** 微信永久失败分类。
+ *
+ * - `invalid_openid`（40003）：openid 不属于本公众号/已失效，重试永远失败；
+ * - `require_subscribe`（43004）：用户未关注公众号，模板消息无法送达；
+ * - `other`：可重试的临时错误（系统繁忙、频率限制等）。
+ */
+export type WechatFailureKind = 'invalid_openid' | 'require_subscribe' | 'other';
+
+export function classifyWechatFailure(message: string): WechatFailureKind {
+    const text = String(message || '').toLowerCase();
+    if (text.includes('invalid openid') || text.includes('40003')) return 'invalid_openid';
+    if (text.includes('require subscribe') || text.includes('43004')) return 'require_subscribe';
+    return 'other';
 }
 
 export interface EnqueueResult {
@@ -586,9 +603,22 @@ export class WechatPushService {
     // ==================== 龙头股推送 ====================
 
     private static async getAllWechatOpenids(): Promise<string[]> {
-        // 推送给所有已注册的微信用户
+        // 推送给所有已注册的微信用户。
+        // 排除近 7 天返回过 40003 invalid openid 的账号：这类 openid 不属于当前公众号，
+        // 重试永远失败，只会制造日志噪音（2026-11-30：单条推送 37 人失败中 23 人是此因）。
+        // 7 天窗口给用户重新授权/重新关注留出恢复机会，过期后自动重试一次。
         const result = await pool.query(
-            `SELECT DISTINCT openid FROM users WHERE openid IS NOT NULL AND openid <> ''`,
+            `SELECT DISTINCT u.openid
+             FROM users u
+             WHERE u.openid IS NOT NULL
+               AND u.openid <> ''
+               AND NOT EXISTS (
+                   SELECT 1 FROM wechat_push_logs l
+                   WHERE l.openid = u.openid
+                     AND l.status = 'failed'
+                     AND l.error_msg ILIKE '%invalid openid%'
+                     AND l.sent_at >= NOW() - INTERVAL '7 days'
+               )`,
         );
         return result.rows.map((r: UserOpenidRow) => String(r.openid));
     }
@@ -872,6 +902,7 @@ export class WechatPushService {
             skipped: 0,
             failed: 0,
             logs: [],
+            errcode_counts: {},
         };
 
         if (!payload || !payload.title) return pushResult;
@@ -890,12 +921,24 @@ export class WechatPushService {
                 pushResult.logs.push({ openid, status: 'sent', reason: null, wechat_response: wxResponse });
             } catch (err: unknown) {
                 const errorMsg = err instanceof Error ? err.message : String(err);
-                WechatPushService.log('market_event', 'template send failed', { openid, event_id: eventId, error: errorMsg });
+                // 不逐 openid 打日志：单条推送 37 人失败会刷 37 行（2026-11-30 日志 148 行）。
+                // 明细仍逐条落库（wechat_push_logs），循环结束后只打一条按 errcode 汇总的日志。
+                const kind = classifyWechatFailure(errorMsg);
+                pushResult.errcode_counts![kind] = (pushResult.errcode_counts![kind] || 0) + 1;
                 await WechatPushService.insertMarketEventPushLog(eventId, openid, 'failed', errorMsg, null, payload);
                 pushResult.failed += 1;
                 pushResult.logs.push({ openid, status: 'failed', reason: errorMsg });
             }
         }
+
+        WechatPushService.log('market_event', 'dispatch done', {
+            event_id: eventId,
+            matched: pushResult.matched_users,
+            sent: pushResult.sent,
+            skipped: pushResult.skipped,
+            failed: pushResult.failed,
+            reasons: pushResult.errcode_counts,
+        });
 
         return pushResult;
     }
