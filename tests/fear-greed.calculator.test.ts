@@ -62,6 +62,9 @@ function makeClient(): TushareClient {
                             ts_code, pre_close: pre, close, high,
                             pct_chg: Math.round(((close - pre) / pre) * 10000) / 100,
                         });
+                        // 宽度指标按「当日全市场 → 成分股过滤」取数（2026-11-02 事故后的口径），
+                        // 所以按日返回里必须带沪深300 成分股，否则宽度恒为 0、历史序列为空。
+                        const breadthChg = late ? 2 : -1;
                         return [
                             // 早段 1 只涨停，后段 2 只涨停（封板率抬升）；600001 全期封板 → 连板递增
                             mk('600001.SH', base, r2(base * 1.1), r2(base * 1.1)),
@@ -70,6 +73,10 @@ function makeClient(): TushareClient {
                             mk('300001.SZ', base, base + 5, r2(base * 1.2)),
                             // 跌停
                             mk('600003.SH', base, r2(base * 0.9), r2(base * 0.9)),
+                            // 沪深300 成分股（宽度用）：早段跌、后段涨 → 宽度 0 → 100
+                            mk('000001.SZ', base, base + breadthChg, base + breadthChg),
+                            mk('000002.SZ', base, base + breadthChg, base + breadthChg),
+                            mk('600000.SH', base, base + breadthChg, base + breadthChg),
                         ];
                     }
                     // 沪深300成分股：近期 pct_chg 正值占比升高 → 宽度走强
@@ -186,9 +193,14 @@ test('breadth 在 daily 无数据的交易日不落库占位 50，最新值回�
     const client: TushareClient = {
         async request(apiName, params, fields) {
             const p = params as { trade_date?: string };
-            if (apiName === 'daily' && !p.trade_date) {
-                const rows = await base.request(apiName, params, fields);
-                return rows.filter((r) => !unpublished.has(String(r.trade_date)));
+            if (apiName === 'daily') {
+                // EOD 未发布：按日（宽度）和按区间（涨跌停）两条路都必须返回空，
+                // 只过滤按区间那条已经拦不住宽度（宽度现在走按日）。
+                if (p.trade_date && unpublished.has(p.trade_date)) return [];
+                if (!p.trade_date) {
+                    const rows = await base.request(apiName, params, fields);
+                    return rows.filter((r) => !unpublished.has(String(r.trade_date)));
+                }
             }
             return base.request(apiName, params, fields);
         },
