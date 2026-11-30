@@ -8,7 +8,7 @@
 //   研判层是市场级的（subject=ALL），与自选股洞察无关；消费方（前端 / 内部工具）
 //   应当能按路径直接找到它。
 import { Router, type Request, type Response } from 'express';
-import pool from '../../core/db';
+import { loadInsight } from './marketInsightStore';
 
 const router: Router = Router();
 const INTERNAL_TOKEN = process.env.INTERNAL_API_TOKEN || process.env.INTERNAL_TOKEN || 'change-me-in-production';
@@ -38,26 +38,12 @@ router.get('/', async (req: Request, res: Response) => {
     }
 
     try {
-        const { rows } = date === ''
-            ? await pool.query(
-                `SELECT trade_date::text AS date, payload, spec_version, computed_at::text AS computed_at
-                   FROM market_insight_daily ORDER BY trade_date DESC LIMIT 1`,
-            )
-            : await pool.query(
-                `SELECT trade_date::text AS date, payload, spec_version, computed_at::text AS computed_at
-                   FROM market_insight_daily WHERE trade_date = $1::date`,
-                [date],
-            );
-
-        if (rows.length === 0) {
+        const row = await loadInsight(date === '' ? null : date);
+        if (row === null) {
             res.status(404).json({ code: 404, message: date === '' ? '暂无研判结果' : `No insight for ${date}` });
             return;
         }
-        const row = rows[0];
-        res.json({
-            code: 200,
-            data: { ...row.payload, computed_at: row.computed_at },
-        });
+        res.json({ code: 200, data: { ...row.payload, computed_at: row.computedAt } });
     } catch (err: unknown) {
         console.error('[Internal] market-insight error:', errMsg(err));
         res.status(502).json({ code: 502, message: errMsg(err) });
