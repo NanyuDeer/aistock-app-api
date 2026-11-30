@@ -106,6 +106,9 @@ import { NotificationRetryService } from './core/notification/NotificationRetryS
 import predictionInternalRouter from './modules/prediction/internalRouter';
 import predictionPublicRouter from './modules/prediction/publicRouter';
 
+// claims 账本读侧（研判层消费 claim_ledger + claim_verification）
+import claimsInternalRouter from './modules/claims/internalRouter';
+
 // calendar 日历模块（节奏大师：交割日规则 + 事件日历 + rhythm-master 三版本读取）
 import { calendarInternalRouter } from './modules/calendar/internalRouter';
 import { rhythmMasterPublicRouter } from './modules/calendar/publicRouter';
@@ -681,6 +684,8 @@ app.use('/internal', internalRouter);
 app.use('/internal/stock-trace', stockTraceInternalRouter);
 
 app.use('/internal/insight', insightInternalRouter);
+
+app.use('/internal/claims', claimsInternalRouter); // 账本读侧：claim + 了结状态（研判层消费）
 
 app.use('/internal/predictions', predictionInternalRouter);
 
