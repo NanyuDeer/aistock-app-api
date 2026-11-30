@@ -66,6 +66,24 @@ export interface MarketInsightPayload {
     baseline: BaselineItem[];
     constraint: string;
     invalidation: string[];
+    /** 局面：广度 × 杠杆，见 §10.1 */
+    regime: { id: RegimeId; label: string; meaning: string; days: number };
+    /** 与 5 个交易日前比的转强/转弱/结构变化；无法比较时为 null */
+    shift: string | null;
+    /** 基线方向与杠杆/局面打架时的提示；不打架为 null */
+    conflict: string | null;
+    /** 画格子图/区间图要的原始数字（文案可以概括，图不能） */
+    metrics: {
+        up_ratio: number;
+        limit_up: number;
+        limit_down: number;
+        traded: number;
+        ew_ret: number;
+        purge_drawdown: number | null;
+        purge_days: number | null;
+        /** 三维档位（0/1/2），前端据此点亮格数 */
+        buckets: { breadth: number | null; vol: number | null; margin: number | null };
+    };
     /** 本次缺失的输入：rarity / purge / baseline。缺失不阻断，但必须说出来 */
     degraded: string[];
     spec_version: string;
@@ -162,16 +180,108 @@ export function buildInvalidation(state: StateFacts): string[] {
     ];
 }
 
+export type RegimeId =
+    | 'euphoria' | 'mild_up' | 'deleverage_rally'
+    | 'divergence'
+    | 'contrarian_bid' | 'grind_down' | 'selloff_delever'
+    | 'unknown';
+
+export interface Regime {
+    id: RegimeId;
+    label: string;
+    meaning: string;
+}
+
+const REGIMES: Record<RegimeId, Regime> = {
+    euphoria: { id: 'euphoria', label: '亢奋普涨', meaning: '几乎都在涨，借钱的钱也在加' },
+    mild_up: { id: 'mild_up', label: '温和普涨', meaning: '多数在涨，杠杆没怎么动' },
+    deleverage_rally: { id: 'deleverage_rally', label: '缩杠杆反弹', meaning: '涨得多，但借钱的钱在往外撤' },
+    divergence: { id: 'divergence', label: '分化震荡', meaning: '涨跌各半，方向不明' },
+    contrarian_bid: { id: 'contrarian_bid', label: '逆势加仓', meaning: '多数在跌，却有人在加杠杆抄底' },
+    grind_down: { id: 'grind_down', label: '阴跌', meaning: '多数在跌，杠杆没动，慢慢磨' },
+    selloff_delever: { id: 'selloff_delever', label: '杀跌去杠杆', meaning: '多数在跌，借钱的钱也在撤，最难受的一种' },
+    unknown: { id: 'unknown', label: '局面数据不足', meaning: '预热期，杠杆维度还没算出来' },
+};
+
+/**
+ * 局面 = 广度 × 杠杆。只取这两维：七个组合里最少的也有 142 天，
+ * 加上波动维度会切出十几个只出现几十次的碎片，读的人记不住，统计也没意义。
+ */
+export function classifyRegime(breadth: number | null, margin: number | null): Regime {
+    if (breadth === null || margin === null) return REGIMES.unknown;
+    if (breadth === 1) return REGIMES.divergence;
+    if (breadth === 2) {
+        if (margin === 2) return REGIMES.euphoria;
+        if (margin === 1) return REGIMES.mild_up;
+        return REGIMES.deleverage_rally;
+    }
+    if (margin === 2) return REGIMES.contrarian_bid;
+    if (margin === 1) return REGIMES.grind_down;
+    return REGIMES.selloff_delever;
+}
+
+export interface PrevBuckets {
+    breadth: number | null;
+    margin: number | null;
+}
+
+/**
+ * 与 5 个交易日前比：只报转强/转弱/结构变化。
+ * 不做"连续第几天转强"这类需要更多历史的分层说法。
+ */
+export function buildShift(
+    current: Regime,
+    currentBreadth: number | null,
+    prev: PrevBuckets | null,
+): string | null {
+    if (prev === null) return null;
+    const prevRegime = classifyRegime(prev.breadth, prev.margin);
+    if (prevRegime.id === current.id) return null;
+
+    const trend = currentBreadth === null || prev.breadth === null
+        ? null
+        : currentBreadth > prev.breadth ? '转强'
+            : currentBreadth < prev.breadth ? '转弱' : null;
+
+    if (trend === null) return `较一周前结构变化（${prevRegime.label} → ${current.label}）`;
+    return `较一周前${trend}（${prevRegime.label} → ${current.label}）`;
+}
+
+/**
+ * 矛盾：只在两种情况下写，其余返回 null —— 不硬凑。
+ * 写法是"把冲突摆出来"，不是"给个综合结论"。
+ */
+export function buildConflict(
+    baseline: BaselineItem[],
+    regime: Regime,
+    purge: PurgeFacts | null,
+): string | null {
+    const anyBull = baseline.some((b) => b.p50 > 0);
+    const allBear = baseline.length > 0 && baseline.every((b) => b.p50 < 0);
+
+    if (anyBull && purge !== null && purge.phase === 'purging') {
+        return '历史上这种走法之后多半反弹，但融资盘还在往外撤，两个信号不一致';
+    }
+    if (allBear && (regime.id === 'euphoria' || regime.id === 'mild_up' || regime.id === 'deleverage_rally')) {
+        return '今天涨得多，但历史上同类位置后续偏弱';
+    }
+    return null;
+}
+
 export interface BuildInsightArgs {
     state: StateFacts;
     rarity: RarityFacts | null;
     purge: PurgeFacts | null;
     baseline: BaselineItem[];
+    /** 当前局面连续天数（由脚本按历史算好传进来） */
+    regimeDays: number;
+    /** 5 个交易日前的广度/杠杆档位；历史不足时 null */
+    prev: PrevBuckets | null;
 }
 
 /** 五段组装。缺什么进 `degraded`，不吞。 */
 export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
-    const { state, rarity, purge, baseline } = args;
+    const { state, rarity, purge, baseline, regimeDays, prev } = args;
     const degraded: string[] = [];
 
     if (rarity === null || rarity.windowDays < MIN_RARITY_WINDOW) degraded.push('rarity');
@@ -182,10 +292,30 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
         ? `今日没有可引用的历史基线（当日档位不在任何已结论格子里）；${buildConstraint(purge)}`
         : buildConstraint(purge);
 
+    const breadth = state.buckets.breadth ?? null;
+    const regime = classifyRegime(breadth, state.buckets.margin ?? null);
+
     return {
         date: state.date,
         phenomenon: buildPhenomenon(state, rarity),
         position: buildPosition(state.buckets),
+        regime: { ...regime, days: regimeDays },
+        shift: buildShift(regime, breadth, prev),
+        conflict: buildConflict(baseline, regime, purge),
+        metrics: {
+            up_ratio: state.upRatio,
+            limit_up: state.limitUp,
+            limit_down: state.limitDown,
+            traded: state.traded,
+            ew_ret: state.ewRet,
+            purge_drawdown: purge === null ? null : purge.drawdown,
+            purge_days: purge === null ? null : purge.episodeDays,
+            buckets: {
+                breadth: state.buckets.breadth ?? null,
+                vol: state.buckets.vol ?? null,
+                margin: state.buckets.margin ?? null,
+            },
+        },
         baseline,
         constraint,
         invalidation: buildInvalidation(state),
