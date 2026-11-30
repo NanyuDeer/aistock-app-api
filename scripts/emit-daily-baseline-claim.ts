@@ -1,22 +1,26 @@
 /**
- * S5：把当日状态与一条基线结论写进账本（state → evidence → claim）
+ * S5/S9：把当日状态与基线结论写进账本（state → evidence → claim）
  *
- * 设计：docs/superpowers/specs/2026-11-25-baseline-claim-wiring-design.md
- * 前置：035（claim_ledger.horizon）+ state_daily / state_rarity_daily / forward_return_dist
+ * 设计：
+ *   - S5 接线：docs/superpowers/specs/2026-11-25-baseline-claim-wiring-design.md
+ *   - S9 扩面：docs/superpowers/specs/2026-11-30-claim-coverage-expansion-design.md
+ * 前置：035（horizon）+ 038（margin_purge，仅日链顺序依赖）/ state_daily / forward_return_dist
  *
- * 【为什么只接一条】
- *   第一条 claim 的价值是验证链路能不能跑通，不是堆数量。选
- *   `breadth 低档 × 20 日 × ew_all`：CI 不含 0（+0.45%~+2.39%）、
- *   三段 n_eff 15/14/13 都过门槛、语义最直白。
+ * 【为什么从"只接一格"扩到"按规则挑格子"】
+ *   S5 只接 `breadth 低档 × 20 日 × ew_all` 是为了先跑通链路，不是为了永远只记一句话。
+ *   S7 的验证闭环上线后，瓶颈变成"样本攒得太慢"（1/3 的交易日才产一条，30 条要两年多）。
+ *   现在按规则挑：ALL 段、20 日、status='ok'、且中位数的 bootstrap CI 排除 0 的格子，
+ *   当日档位命中哪几个就发哪几条。
  *
- * 【三条硬约束】
- *   1. **evidence 每天都写，claim 有条件才写。**
- *      状态是事实，结论是推断。混在一起出问题时无法判断是状态算错还是推断错。
- *   2. **source 固定 `internal_state`。**
- *      状态与行情快照是同一批日线的两种投影，不是独立来源（设计文档 §14.4）。
- *      拿它去凑"高置信需 2 个独立来源"是自欺。
- *   3. **confidence 必须落在 prob_up 的 bootstrap CI 内**（§14.1）。
- *      超出就 clamp 并告警 —— 不允许"看起来很可信"就抬上去。
+ * 【为什么必须剔除 CI 跨 0 的格子】
+ *   status='ok' 只保证三段可判定、同向、无显著反向，**不保证中位数本身异于 0**。
+ *   把 CI 跨 0 的格子记成 claim，等于记一条"没有方向"的判断；之后算命中率时它会进分母，
+ *   让命中率往 50% 回归 —— 那不是验证，是注水。
+ *
+ * 【三条硬约束（沿用 S5）】
+ *   1. **evidence 每天都写，claim 有条件才写。** 状态是事实，结论是推断。
+ *   2. **source 固定 `internal_state`。** 与行情快照同源，不是独立来源，别拿它凑"两个独立来源"。
+ *   3. **confidence 必须落在 prob_up 的 bootstrap CI 内**，超出就 clamp 并告警。
  *
  * 用法：
  *   node --import tsx scripts/emit-daily-baseline-claim.ts
@@ -25,22 +29,27 @@
  */
 
 import pool from '../src/core/db';
+import {
+    anchorConfidence,
+    buildClaimId,
+    buildStatement,
+    isEmittable,
+    selectCells,
+    type FrdCell,
+} from '../src/modules/insight/claimEmission';
 import { buildSourceRef } from '../src/modules/insight/claimVerification';
 
 // ---------------------------------------------------------------------------
-// 配置：这一版只接一个格子
+// 配置
 // ---------------------------------------------------------------------------
 
 const PRODUCER = 's3_baseline@v1';
-const TARGET = {
-    dim: 'breadth',
-    bucket: 0,          // 广度低档（上涨占比 < 35%）
-    horizon: 20,
-    segment: 'ALL',
-    caliber: 'ew_all',
-} as const;
+/** 本批只接 20 个交易日（mid）；5/10 日留给以后，避免报告混算三套节奏 */
+const HORIZON_DAYS = 20;
 /** 20 个交易日 → PredictionHorizonType 的 mid（035 的白名单只认 short/mid/long） */
 const HORIZON_KEY = 'mid';
+const SEGMENT = 'ALL';
+const CALIBERS = ['ew_all', 'hs300'];
 const MIN_RARITY_WINDOW = 250;
 
 function arg(n: string): string | null {
@@ -86,14 +95,6 @@ function dec(v: number | null, digits = 3): string {
     return v.toFixed(digits);
 }
 
-function clamp(x: number, lo: number | null, hi: number | null): { v: number; clamped: boolean } {
-    let v = x;
-    let clamped = false;
-    if (lo !== null && v < lo) { v = lo; clamped = true; }
-    if (hi !== null && v > hi) { v = hi; clamped = true; }
-    return { v, clamped };
-}
-
 const ymd = (d: string): string => d.replace(/-/g, '');
 
 // ---------------------------------------------------------------------------
@@ -108,7 +109,7 @@ interface StateRow {
     lu: number;
     ld: number;
     ewRet: number;
-    bucket: number | null;
+    buckets: Record<string, number | null>;
     specVersion: string;
     limitApprox: boolean;
 }
@@ -116,13 +117,15 @@ interface StateRow {
 async function loadState(date: string): Promise<StateRow | null> {
     const r = await pool.query(
         `SELECT trade_date::text AS d, traded_count, breadth_up_ratio, breadth_median_pct,
-                limit_up_count, limit_down_count, ew_ret, bucket_breadth,
+                limit_up_count, limit_down_count, ew_ret,
+                bucket_breadth, bucket_limit, bucket_momentum, bucket_vol, bucket_margin, bucket_dispersion,
                 spec_version, limit_approx
            FROM state_daily WHERE trade_date = $1::date`,
         [date],
     );
     if (r.rowCount === 0) return null;
     const x = r.rows[0];
+    const bucket = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
     return {
         d: x.d,
         traded: Number(x.traded_count),
@@ -131,7 +134,14 @@ async function loadState(date: string): Promise<StateRow | null> {
         lu: Number(x.limit_up_count),
         ld: Number(x.limit_down_count),
         ewRet: Number(x.ew_ret),
-        bucket: x.bucket_breadth === null ? null : Number(x.bucket_breadth),
+        buckets: {
+            breadth: bucket(x.bucket_breadth),
+            limit: bucket(x.bucket_limit),
+            momentum: bucket(x.bucket_momentum),
+            vol: bucket(x.bucket_vol),
+            margin: bucket(x.bucket_margin),
+            dispersion: bucket(x.bucket_dispersion),
+        },
         specVersion: String(x.spec_version),
         limitApprox: Boolean(x.limit_approx),
     };
@@ -156,34 +166,38 @@ async function loadRarity(date: string): Promise<RarityRow | null> {
     };
 }
 
-interface FrdRow {
-    status: string;
-    nEff: number;
-    nObs: number;
-    p25: number | null; p50: number | null; p75: number | null;
-    probUp: number | null; probUpLow: number | null; probUpHigh: number | null;
-    dateMin: string; dateMax: string;
-}
-
-async function loadTargetCell(specVersion: string): Promise<FrdRow | null> {
+async function loadCells(specVersion: string): Promise<FrdCell[]> {
     const r = await pool.query(
-        `SELECT status, n_eff, n_obs, p25, p50, p75, prob_up,
-                prob_up_low, prob_up_high, date_min::text AS date_min, date_max::text AS date_max
+        `SELECT dim, bucket, horizon, caliber, status, n_eff,
+                p25::float8 AS p25, p50::float8 AS p50, p75::float8 AS p75,
+                prob_up::float8 AS prob_up,
+                prob_up_low::float8 AS prob_up_low, prob_up_high::float8 AS prob_up_high,
+                ci_low::float8 AS ci_low, ci_high::float8 AS ci_high,
+                date_min::text AS date_min, date_max::text AS date_max
            FROM forward_return_dist
-          WHERE dim = $1 AND bucket = $2 AND horizon = $3
-            AND segment = $4 AND caliber = $5 AND spec_version = $6`,
-        [TARGET.dim, TARGET.bucket, TARGET.horizon, TARGET.segment, TARGET.caliber, specVersion],
+          WHERE segment = $1 AND horizon = $2
+            AND caliber = ANY($3::text[])
+            AND spec_version = $4`,
+        [SEGMENT, HORIZON_DAYS, CALIBERS, specVersion],
     );
-    if (r.rowCount === 0) return null;
-    const x = r.rows[0];
-    return {
+    return r.rows.map((x) => ({
+        dim: String(x.dim),
+        bucket: Number(x.bucket),
+        horizon: Number(x.horizon),
+        caliber: String(x.caliber),
         status: String(x.status),
         nEff: Number(x.n_eff),
-        nObs: Number(x.n_obs),
-        p25: num(x.p25), p50: num(x.p50), p75: num(x.p75),
-        probUp: num(x.prob_up), probUpLow: num(x.prob_up_low), probUpHigh: num(x.prob_up_high),
-        dateMin: x.date_min, dateMax: x.date_max,
-    };
+        p25: Number(x.p25),
+        p50: Number(x.p50),
+        p75: Number(x.p75),
+        probUp: Number(x.prob_up),
+        probUpLow: num(x.prob_up_low),
+        probUpHigh: num(x.prob_up_high),
+        ciLow: num(x.ci_low),
+        ciHigh: num(x.ci_high),
+        dateMin: String(x.date_min),
+        dateMax: String(x.date_max),
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +215,6 @@ interface EvidenceDraft {
 function buildEvidence(state: StateRow, rarity: RarityRow | null): EvidenceDraft {
     const id = `ev_${ymd(state.d)}_state`;
     // rarity 缺失时 statement 里会出现 "—"（分位拿不到），那是降级，必须标 partial。
-    // 不能因为"主数字都在"就写 ok —— 读的人会以为分位也算过了。
     const rarityUsable = rarity !== null && rarity.windowDays >= MIN_RARITY_WINDOW;
     const quality: 'ok' | 'partial' = state.limitApprox || !rarityUsable ? 'partial' : 'ok';
 
@@ -217,7 +230,7 @@ function buildEvidence(state: StateRow, rarity: RarityRow | null): EvidenceDraft
     const payload = {
         state_date: state.d,
         spec_version: state.specVersion,
-        bucket_breadth: state.bucket,
+        bucket_breadth: state.buckets.breadth,
         values: {
             traded_count: state.traded,
             breadth_up_ratio: state.upRatio,
@@ -248,43 +261,30 @@ async function writeEvidence(draft: EvidenceDraft, date: string): Promise<void> 
     );
 }
 
-async function writeClaim(state: StateRow, frd: FrdRow, evidenceId: string): Promise<{ id: string; statement: string; confidence: number } | null> {
-    const id = `cl_${ymd(state.d)}_ALL_trend_s3`;
+interface WrittenClaim {
+    id: string;
+    confidence: number;
+    statement: string;
+}
 
-    // confidence：先取 prob_up 点估计，再钳到 bootstrap CI 内
-    const raw = frd.probUp ?? 0;
-    const { v: clampedValue, clamped } = clamp(raw, frd.probUpLow, frd.probUpHigh);
-    // claim_ledger.confidence 是 NUMERIC(4,3)：显式取 3 位，
-    // 否则日志打 0.5963、库里存 0.596，日后对不上账
-    const confidence = Math.round(clampedValue * 1000) / 1000;
+async function writeClaim(state: StateRow, cell: FrdCell, evidenceId: string): Promise<WrittenClaim | null> {
+    const id = buildClaimId(state.d, cell);
+    const { value: confidence, clamped } = anchorConfidence(cell);
     if (clamped) {
         console.warn(
-            `[S5] prob_up=${raw} 落在自身 CI [${frd.probUpLow}, ${frd.probUpHigh}] 之外，已钳制。` +
+            `[S9] ${cell.dim}|${cell.bucket}|${cell.caliber} 的 prob_up=${cell.probUp} ` +
+            `落在自身 CI [${cell.probUpLow}, ${cell.probUpHigh}] 之外，已钳制。` +
             ' 这通常说明 bootstrap 出了问题，应检查而不是静默接受。',
         );
     }
 
-    // 三段措辞：只有 status='ok' 才算"未发现反向证据"
-    const segmentText = frd.status === 'ok'
-        ? '三段均未发现反向证据'
-        : frd.status === 'segment_limited'
-            ? '仅部分时段有效'
-            : '样本不足';
-
-    const statement = [
-        `广度低档下，未来 ${TARGET.horizon} 日全市场等权收益中位数为正`,
-        `历史中位数 ${pct(frd.p50)}，P25 ${pct(frd.p25)}，P75 ${pct(frd.p75)}`,
-        `P(涨) ${ratio(frd.probUp, 1)}`,
-        `有效样本 n_eff=${frd.nEff}（${frd.dateMin.slice(0, 7)} ~ ${frd.dateMax.slice(0, 7)}，${segmentText}）`,
-        `左尾较厚：约四分之一的情形亏损超过 ${pctAbs(frd.p25, 2)}`,
-    ].join('；') + '。';
-
+    const statement = buildStatement(cell);
     const sourceRef = buildSourceRef({
-        dim: TARGET.dim,
-        bucket: TARGET.bucket,
-        horizon: TARGET.horizon,
-        segment: TARGET.segment,
-        caliber: TARGET.caliber,
+        dim: cell.dim,
+        bucket: cell.bucket,
+        horizon: cell.horizon,
+        segment: SEGMENT,
+        caliber: cell.caliber,
         specVersion: state.specVersion,
     });
 
@@ -297,13 +297,10 @@ async function writeClaim(state: StateRow, frd: FrdRow, evidenceId: string): Pro
                  $6::timestamptz, $7, $8, $9)
          ON CONFLICT (claim_id) DO NOTHING`,
         [id, statement, evidenceId, confidence, PRODUCER, `${state.d}T15:00:00+08:00`,
-         HORIZON_KEY, TARGET.horizon, sourceRef],
+         HORIZON_KEY, cell.horizon, sourceRef],
     );
-    if (res.rowCount === 0) {
-        console.log(`[S5] ${id} 已存在，跳过（append-only，要改结论请换序号）`);
-        return null;
-    }
-    return { id, statement, confidence };
+    if (res.rowCount === 0) return null;
+    return { id, confidence, statement };
 }
 
 // ---------------------------------------------------------------------------
@@ -324,10 +321,12 @@ async function main(): Promise<void> {
     if (!state) throw new Error(`${date} 的 state_daily 不存在，先跑状态构建`);
 
     const rarity = await loadRarity(date as string);
-    const frd = await loadTargetCell(state.specVersion);
+    const cells = await loadCells(state.specVersion);
+    const selected = selectCells(cells, state.buckets, HORIZON_DAYS);
 
-    console.log(`[S5] ${state.d}  breadth_bucket=${state.bucket ?? 'NULL'}  spec=${state.specVersion}`);
-    console.log(`[S5] 目标格 ${TARGET.dim}/${TARGET.bucket}/h${TARGET.horizon}/${TARGET.segment}/${TARGET.caliber} → ${frd?.status ?? '缺失'}`);
+    console.log(`[S9] ${state.d}  spec=${state.specVersion}  档位 ${JSON.stringify(state.buckets)}`);
+    const eligible = cells.filter(isEmittable).length;
+    console.log(`[S9] 载入 ${cells.length} 格（ALL/${HORIZON_DAYS}日/2 口径），可发 ${eligible} 格，当日命中 ${selected.length} 格`);
 
     if (dry) {
         const ev = buildEvidence(state, rarity);
@@ -335,48 +334,44 @@ async function main(): Promise<void> {
         console.log('evidence:', ev.id);
         console.log('  ', ev.statement);
         console.log('   quality =', ev.quality);
-        if (state.bucket === TARGET.bucket && frd?.status === 'ok') {
-            console.log('\nclaim: 将产出（status=ok 且当日为低档）');
-            console.log('   confidence 锚 =', frd.probUp, 'CI =', [frd.probUpLow, frd.probUpHigh]);
-        } else {
-            console.log('\nclaim: 不产出（当日档位=' + (state.bucket ?? 'NULL') + '，目标 status=' + (frd?.status ?? '无') + '）');
+        for (const c of selected) {
+            const { value } = anchorConfidence(c);
+            console.log(`claim ${buildClaimId(state.d, c)}  confidence=${value}`);
+            console.log('  ', buildStatement(c));
         }
+        if (selected.length === 0) console.log('claim: 当日无可发格子');
         await pool.end();
         return;
     }
 
     const ev = buildEvidence(state, rarity);
     await writeEvidence(ev, state.d);
-    console.log(`[S5] evidence ${ev.id}（quality=${ev.quality}）`);
+    console.log(`[S9] evidence ${ev.id}（quality=${ev.quality}）`);
     console.log('     ', ev.statement);
 
-    if (state.bucket !== TARGET.bucket) {
-        console.log(`[S5] 当日不在低档（bucket=${state.bucket}），不产出 claim`);
-        await pool.end();
-        return;
-    }
-    if (!frd) {
-        console.log('[S5] 目标格缺失，不产出 claim');
-        await pool.end();
-        return;
-    }
-    if (frd.status !== 'ok') {
-        // segment_limited / insufficient / void 一律不产 claim（spec §5）
-        console.log(`[S5] 目标格 status=${frd.status}，不产出 claim（只留 evidence）`);
+    if (selected.length === 0) {
+        console.log('[S9] 当日没有命中且可发的格子，不产出 claim');
         await pool.end();
         return;
     }
 
-    const claim = await writeClaim(state, frd, ev.id);
-    if (claim) {
-        console.log(`[S5] claim ${claim.id}  confidence=${claim.confidence}`);
+    let written = 0;
+    for (const cell of selected) {
+        const claim = await writeClaim(state, cell, ev.id);
+        if (!claim) {
+            console.log(`[S9] ${buildClaimId(state.d, cell)} 已存在，跳过（append-only，要改结论请换序号）`);
+            continue;
+        }
+        written += 1;
+        console.log(`[S9] claim ${claim.id}  confidence=${claim.confidence}`);
         console.log('     ', claim.statement);
     }
+    console.log(`[S9] 本次写入 ${written} 条 claim`);
     await pool.end();
 }
 
 main().catch(async (e) => {
-    console.error('[S5] 失败：', e instanceof Error ? e.message : e);
+    console.error('[S9] 失败：', e instanceof Error ? e.message : e);
     await pool.end().catch(() => undefined);
     process.exit(1);
 });
