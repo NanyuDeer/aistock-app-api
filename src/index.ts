@@ -98,6 +98,8 @@ import { StockSyncService } from './modules/monitor/StockSyncService';
 // insight 自选股洞察模块
 import { runCycle as runInsightCycle } from './modules/insight/InsightService';
 import insightInternalRouter from './modules/insight/internalRouter';
+import marketInsightRouter from './modules/insight/marketInsightRouter';
+import { createMarketInsightPublicRouter, productionDeps as marketInsightDeps } from './modules/insight/marketInsightPublicRouter';
 import { InsightController } from './modules/insight/controller';
 import { NotificationService } from './core/notification/NotificationService';
 import { NotificationRetryService } from './core/notification/NotificationRetryService';
@@ -686,6 +688,8 @@ app.use('/internal/stock-trace', stockTraceInternalRouter);
 app.use('/internal/insight', insightInternalRouter);
 
 app.use('/internal/claims', claimsInternalRouter); // 账本读侧：claim + 了结状态（研判层消费）
+app.use('/internal/market-insight', marketInsightRouter); // 市场洞见研判层：现象/位置/基线/约束/失效
+app.use('/api/market-insight', createMarketInsightPublicRouter(marketInsightDeps())); // 洞见卡数据：登录态读取研判结果
 
 app.use('/internal/predictions', predictionInternalRouter);
 

@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+    buildBaselineItem,
+    buildConflict,
+    buildConstraint,
+    buildInsight,
+    buildInvalidation,
+    buildPhenomenon,
+    buildPosition,
+    buildShift,
+    classifyRegime,
+    type PurgeFacts,
+    type StateFacts,
+} from '../marketInsight';
+import type { FrdCell } from '../claimEmission';
+
+function state(over: Partial<StateFacts> = {}): StateFacts {
+    return {
+        date: '2026-11-30',
+        traded: 5572,
+        upRatio: 0.9652,
+        medianPct: 6.91,
+        limitUp: 504,
+        limitDown: 4,
+        ewRet: 0.0732,
+        buckets: { breadth: 2, limit: 0, momentum: 1, vol: 2, margin: 0, dispersion: 2 },
+        specVersion: 'v1',
+        ...over,
+    };
+}
+
+const rarity = { breadthRank: 0.998, limitRank: 0.998, windowDays: 499 };
+
+function cell(over: Partial<FrdCell> = {}): FrdCell {
+    return {
+        dim: 'limit', bucket: 0, horizon: 20, caliber: 'ew_all', status: 'ok',
+        nEff: 109, p25: -0.0258, p50: 0.0141, p75: 0.0578,
+        probUp: 0.6004, probUpLow: 0.5395, probUpHigh: 0.6661,
+        ciLow: 0.0049, ciHigh: 0.0249,
+        dateMin: '2016-01-04', dateMax: '2026-10-31',
+        ...over,
+    };
+}
+
+function purge(over: Partial<PurgeFacts> = {}): PurgeFacts {
+    return {
+        phase: 'purging', drawdown: -0.2963, episodeId: 19, episodeDays: 90,
+        eventKind: null, ...over,
+    };
+}
+
+test('位置只取三个维度，缺档位时说未知', () => {
+    assert.deepEqual(buildPosition(state().buckets), {
+        breadth: '极宽', vol: '高波动', margin: '低杠杆',
+        summary: '极宽 + 高波动 + 低杠杆',
+    });
+    const missing = buildPosition({ breadth: null, vol: 1, margin: 2 });
+    assert.equal(missing.breadth, '广度未知');
+    assert.equal(missing.vol, '中波动');
+});
+
+test('现象有分位就用分位，没有就写缺失', () => {
+    assert.ok(buildPhenomenon(state(), rarity).includes('近三年分位 0.998'));
+    assert.ok(buildPhenomenon(state(), null).includes('近三年分位 缺失'));
+});
+
+test('约束按出清阶段生成，完成信号只在事件日出现', () => {
+    assert.equal(buildConstraint(null), '无出清数据（margin_purge_daily 尚无该日）');
+    assert.ok(buildConstraint(purge({ phase: 'none' })).includes('不在出清区间'));
+    const purging = buildConstraint(purge());
+    assert.ok(purging.includes('两融仍在出清'));
+    assert.ok(purging.includes('第 19 个回合第 90 个交易日'));
+    assert.ok(!purging.includes('完成信号'));
+    assert.ok(buildConstraint(purge({ eventKind: 'complete' })).includes('出清完成信号'));
+    assert.ok(buildConstraint(purge({ phase: 'easing' })).includes('出清回补中'));
+});
+
+test('失效条件：阈值由当日数值推，且有下限', () => {
+    const lines = buildInvalidation(state());
+    assert.deepEqual(lines, [
+        '涨停家数回落到 101 家以下',     // round(504 × 0.2)
+        '上涨占比跌破 66.5%',            // 96.52% − 30pp
+        '出清回合结束（余额回到 -8% 以内）',
+    ]);
+    // 极小的涨停数不该给出「回落到 0 家以下」
+    const calm = buildInvalidation(state({ limitUp: 10, upRatio: 0.42 }));
+    assert.ok(calm[0].includes('100 家以下'));
+    assert.ok(calm[1].includes('35.0%'));  // 42% − 30pp = 12% → 取下限 35%
+});
+
+test('基线一条一段话，不做综合分', () => {
+    const item = buildBaselineItem(cell());
+    assert.equal(item.cell, 'limit0/ew_all/h20');
+    assert.equal(item.text, '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%');
+    assert.equal(item.n_eff, 109);
+    // 区间图要数字，不能只给文案
+    assert.deepEqual([item.p25, item.p50, item.p75, item.prob_up], [-0.0258, 0.0141, 0.0578, 0.6004]);
+});
+
+test('缺输入不阻断，但必须进 degraded 并在约束里说明', () => {
+    const full = buildInsight({
+        state: state(), rarity, purge: purge(), baseline: [buildBaselineItem(cell())],
+        regimeDays: 6, prev: null,
+    });
+    assert.deepEqual(full.degraded, []);
+    assert.deepEqual(full.invalidation.length, 3);
+
+    const empty = buildInsight({
+        state: state(), rarity: null, purge: null, baseline: [],
+        regimeDays: 1, prev: null,
+    });
+    assert.deepEqual(empty.degraded, ['rarity', 'purge', 'baseline']);
+    assert.ok(empty.constraint.startsWith('今日没有可引用的历史基线'));
+    assert.ok(empty.constraint.includes('无出清数据'));
+});
+
+test('局面：广度 × 杠杆的七个组合，缺档位为未知', () => {
+    const cases: Array<[number | null, number | null, string]> = [
+        [2, 2, '亢奋普涨'],
+        [2, 1, '温和普涨'],
+        [2, 0, '缩杠杆反弹'],
+        [1, 0, '分化震荡'],
+        [1, 2, '分化震荡'],
+        [0, 2, '逆势加仓'],
+        [0, 1, '阴跌'],
+        [0, 0, '杀跌去杠杆'],
+        [null, 0, '局面数据不足'],
+    ];
+    for (const [b, m, label] of cases) {
+        assert.equal(classifyRegime(b, m).label, label, `b=${b} m=${m}`);
+    }
+});
+
+test('变化：局面变了才报，转强转弱由广度决定', () => {
+    const cur = classifyRegime(0, 2);   // 逆势加仓
+    // 一周前是杀跌去杠杆（广度 0，杠杆 0）：广度没变 → 结构变化
+    assert.equal(buildShift(cur, 0, { breadth: 0, margin: 0 }), '较一周前结构变化（杀跌去杠杆 → 逆势加仓）');
+    // 一周前是分化（广度 1）→ 转弱
+    assert.equal(buildShift(cur, 0, { breadth: 1, margin: 1 }), '较一周前转弱（分化震荡 → 逆势加仓）');
+    // 一周前同样是逆势加仓 → 不报
+    assert.equal(buildShift(cur, 0, { breadth: 0, margin: 2 }), null);
+    // 没有历史 → 不报
+    assert.equal(buildShift(cur, 0, null), null);
+});
+
+test('矛盾：只在两种情况下出现，其余不硬凑', () => {
+    const bull = buildBaselineItem(cell({ p50: 0.0141 }));
+    const bear = buildBaselineItem(cell({ p50: -0.0092, probUp: 0.42 }));
+    const divergence = classifyRegime(1, 0);
+    const euphoria = classifyRegime(2, 2);
+
+    // 基线偏多 + 出清中 → 矛盾
+    assert.ok(buildConflict([bull], divergence, purge())!.includes('两个信号不一致'));
+    // 出清结束（none）→ 不矛盾
+    assert.equal(buildConflict([bull], divergence, purge({ phase: 'none' })), null);
+    // 普涨 + 基线全负 → 矛盾
+    assert.ok(buildConflict([bear], euphoria, purge({ phase: 'none' }))!.includes('后续偏弱'));
+    // 无基线 → 不矛盾
+    assert.equal(buildConflict([], euphoria, purge()), null);
+});
+
+test('buildInsight 带上局面与持续天数', () => {
+    const payload = buildInsight({
+        state: state(), rarity, purge: purge(), baseline: [buildBaselineItem(cell())],
+        regimeDays: 6, prev: { breadth: 2, margin: 1 },
+    });
+    // 默认 state(): 广度 2 + 杠杆 0 → 缩杠杆反弹
+    assert.equal(payload.regime.label, '缩杠杆反弹');
+    assert.equal(payload.shift, '较一周前结构变化（温和普涨 → 缩杠杆反弹）');
+    assert.equal(payload.regime.days, 6);
+    // 图要数字
+    assert.equal(payload.metrics.up_ratio, 0.9652);
+    assert.equal(payload.metrics.purge_drawdown, -0.2963);
+});

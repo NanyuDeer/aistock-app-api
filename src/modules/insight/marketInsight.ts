@@ -1,0 +1,325 @@
+/**
+ * 市场洞见研判层 v1 —— 规则化五段，**不调 LLM、不做方向预测**。
+ *
+ * 设计：docs/superpowers/specs/2026-11-30-market-insight-judgment-design.md
+ *
+ * 它回答的是「现在处在什么位置、历史上同类位置怎么走、有什么在压着、什么情况下这话作废」，
+ * 不回答「明天涨还是跌」。分布不是预测，用错一次就没人信了。
+ *
+ * 缺 rarity / 缺出清 / 当日无基线，都不让整条洞察失败，但必须在 `degraded` 里说清缺了什么——
+ * 静默降级等于让读的人以为这就是全部事实。
+ */
+
+import {
+    BUCKET_LABELS,
+    CALIBER_LABELS,
+    DIM_LABELS,
+    type FrdCell,
+} from './claimEmission';
+
+export interface StateFacts {
+    date: string;
+    traded: number;
+    upRatio: number;
+    medianPct: number;
+    limitUp: number;
+    limitDown: number;
+    ewRet: number;
+    buckets: Record<string, number | null>;
+    specVersion: string;
+}
+
+export interface RarityFacts {
+    breadthRank: number;
+    limitRank: number;
+    windowDays: number;
+}
+
+export interface PurgeFacts {
+    phase: 'none' | 'purging' | 'easing';
+    drawdown: number | null;
+    episodeId: number | null;
+    episodeDays: number | null;
+    eventKind: 'complete' | null;
+}
+
+export interface BaselineItem {
+    cell: string;
+    text: string;
+    n_eff: number;
+    /** 数值字段供前端画区间图（文案可以概括，图不能） */
+    p25: number;
+    p50: number;
+    p75: number;
+    prob_up: number;
+}
+
+export interface MarketInsightPayload {
+    date: string;
+    phenomenon: string;
+    position: {
+        breadth: string;
+        vol: string;
+        margin: string;
+        summary: string;
+    };
+    baseline: BaselineItem[];
+    constraint: string;
+    invalidation: string[];
+    /** 局面：广度 × 杠杆，见 §10.1 */
+    regime: { id: RegimeId; label: string; meaning: string; days: number };
+    /** 与 5 个交易日前比的转强/转弱/结构变化；无法比较时为 null */
+    shift: string | null;
+    /** 基线方向与杠杆/局面打架时的提示；不打架为 null */
+    conflict: string | null;
+    /** 画格子图/区间图要的原始数字（文案可以概括，图不能） */
+    metrics: {
+        up_ratio: number;
+        limit_up: number;
+        limit_down: number;
+        traded: number;
+        ew_ret: number;
+        purge_drawdown: number | null;
+        purge_days: number | null;
+        /** 三维档位（0/1/2），前端据此点亮格数 */
+        buckets: { breadth: number | null; vol: number | null; margin: number | null };
+    };
+    /** 本次缺失的输入：rarity / purge / baseline。缺失不阻断，但必须说出来 */
+    degraded: string[];
+    spec_version: string;
+}
+
+const BREADTH_WORDS = ['窄', '中性', '极宽'];
+const VOL_WORDS = ['低波动', '中波动', '高波动'];
+const MARGIN_WORDS = ['低杠杆', '中杠杆', '高杠杆'];
+
+const MIN_RARITY_WINDOW = 250;
+/** 失效条件的下限，避免涨跌幅极小时给出「涨停回落到 0 家以下」这种废话 */
+const LIMIT_FLOOR = 100;
+const BREADTH_FLOOR = 0.35;
+
+function word(words: string[], bucket: number | null, fallback: string): string {
+    if (bucket === null || bucket < 0 || bucket >= words.length) return fallback;
+    return words[bucket];
+}
+
+function pct(v: number, digits = 1): string {
+    const x = v * 100;
+    return `${x >= 0 ? '+' : ''}${x.toFixed(digits)}%`;
+}
+
+function ratio(v: number, digits = 1): string {
+    return `${(v * 100).toFixed(digits)}%`;
+}
+
+/** 现象：只陈述当日事实，不解释 */
+export function buildPhenomenon(state: StateFacts, rarity: RarityFacts | null): string {
+    const rank = rarity !== null && rarity.windowDays >= MIN_RARITY_WINDOW
+        ? `${rarity.breadthRank.toFixed(3)}`
+        : '缺失';
+    return [
+        `全市场 ${state.traded.toLocaleString('en-US')} 只有成交`,
+        `上涨占比 ${ratio(state.upRatio, 2)}（近三年分位 ${rank}）`,
+        `涨停 ${state.limitUp} 家、跌停 ${state.limitDown} 家`,
+        `等权 ${pct(state.ewRet, 2)}`,
+    ].join('，');
+}
+
+/** 位置：只取三个维度拼一句，六个维度堆一起没人读得下去 */
+export function buildPosition(buckets: Record<string, number | null>): MarketInsightPayload['position'] {
+    const breadth = word(BREADTH_WORDS, buckets.breadth ?? null, '广度未知');
+    const vol = word(VOL_WORDS, buckets.vol ?? null, '波动未知');
+    const margin = word(MARGIN_WORDS, buckets.margin ?? null, '杠杆未知');
+    return { breadth, vol, margin, summary: `${breadth} + ${vol} + ${margin}` };
+}
+
+/** 基线：一条 claim 一段话，不合并、不加权、不排序成综合分 */
+export function buildBaselineItem(cell: FrdCell): BaselineItem {
+    const dim = DIM_LABELS[cell.dim] ?? cell.dim;
+    const bucket = BUCKET_LABELS[cell.bucket] ?? `第 ${cell.bucket} 档`;
+    const caliber = CALIBER_LABELS[cell.caliber] ?? cell.caliber;
+    return {
+        cell: `${cell.dim}${cell.bucket}/${cell.caliber}/h${cell.horizon}`,
+        text: `${dim}${bucket}下，${cell.horizon} 日${caliber}中位数 ${pct(cell.p50, 2)}，P(涨) ${ratio(cell.probUp)}`,
+        n_eff: cell.nEff,
+        p25: cell.p25,
+        p50: cell.p50,
+        p75: cell.p75,
+        prob_up: cell.probUp,
+    };
+}
+
+/** 约束：出清状态；缺数据就明说 */
+export function buildConstraint(purge: PurgeFacts | null): string {
+    if (purge === null) return '无出清数据（margin_purge_daily 尚无该日）';
+
+    const dd = purge.drawdown === null ? '回撤未知' : `距一年高点 ${pct(purge.drawdown)}`;
+    if (purge.phase === 'none') return `杠杆不在出清区间（${dd}）`;
+
+    const episode = purge.episodeId === null
+        ? ''
+        : `，第 ${purge.episodeId} 个回合${purge.episodeDays === null ? '' : `第 ${purge.episodeDays} 个交易日`}`;
+    const head = purge.phase === 'purging' ? '两融仍在出清' : '出清回补中';
+    const event = purge.eventKind === 'complete'
+        ? '；今日余额上穿 20 日均线，出现出清完成信号（历史样本不足 10，不作结论）'
+        : '';
+    return `${head}：${dd}${episode}${event}`;
+}
+
+/**
+ * 失效条件：三条固定规则，阈值由当日数值推。
+ * 写死三条、不动态生成——它的作用是「事后能判对错」，不是「显得周全」。
+ */
+export function buildInvalidation(state: StateFacts): string[] {
+    const limitFloor = Math.max(LIMIT_FLOOR, Math.round(state.limitUp * 0.2));
+    const breadthFloor = Math.max(BREADTH_FLOOR, state.upRatio - 0.3);
+    return [
+        `涨停家数回落到 ${limitFloor} 家以下`,
+        `上涨占比跌破 ${ratio(breadthFloor, 1)}`,
+        '出清回合结束（余额回到 -8% 以内）',
+    ];
+}
+
+export type RegimeId =
+    | 'euphoria' | 'mild_up' | 'deleverage_rally'
+    | 'divergence'
+    | 'contrarian_bid' | 'grind_down' | 'selloff_delever'
+    | 'unknown';
+
+export interface Regime {
+    id: RegimeId;
+    label: string;
+    meaning: string;
+}
+
+const REGIMES: Record<RegimeId, Regime> = {
+    euphoria: { id: 'euphoria', label: '亢奋普涨', meaning: '几乎都在涨，借钱的钱也在加' },
+    mild_up: { id: 'mild_up', label: '温和普涨', meaning: '多数在涨，杠杆没怎么动' },
+    deleverage_rally: { id: 'deleverage_rally', label: '缩杠杆反弹', meaning: '涨得多，但借钱的钱在往外撤' },
+    divergence: { id: 'divergence', label: '分化震荡', meaning: '涨跌各半，方向不明' },
+    contrarian_bid: { id: 'contrarian_bid', label: '逆势加仓', meaning: '多数在跌，却有人在加杠杆抄底' },
+    grind_down: { id: 'grind_down', label: '阴跌', meaning: '多数在跌，杠杆没动，慢慢磨' },
+    selloff_delever: { id: 'selloff_delever', label: '杀跌去杠杆', meaning: '多数在跌，借钱的钱也在撤，最难受的一种' },
+    unknown: { id: 'unknown', label: '局面数据不足', meaning: '预热期，杠杆维度还没算出来' },
+};
+
+/**
+ * 局面 = 广度 × 杠杆。只取这两维：七个组合里最少的也有 142 天，
+ * 加上波动维度会切出十几个只出现几十次的碎片，读的人记不住，统计也没意义。
+ */
+export function classifyRegime(breadth: number | null, margin: number | null): Regime {
+    if (breadth === null || margin === null) return REGIMES.unknown;
+    if (breadth === 1) return REGIMES.divergence;
+    if (breadth === 2) {
+        if (margin === 2) return REGIMES.euphoria;
+        if (margin === 1) return REGIMES.mild_up;
+        return REGIMES.deleverage_rally;
+    }
+    if (margin === 2) return REGIMES.contrarian_bid;
+    if (margin === 1) return REGIMES.grind_down;
+    return REGIMES.selloff_delever;
+}
+
+export interface PrevBuckets {
+    breadth: number | null;
+    margin: number | null;
+}
+
+/**
+ * 与 5 个交易日前比：只报转强/转弱/结构变化。
+ * 不做"连续第几天转强"这类需要更多历史的分层说法。
+ */
+export function buildShift(
+    current: Regime,
+    currentBreadth: number | null,
+    prev: PrevBuckets | null,
+): string | null {
+    if (prev === null) return null;
+    const prevRegime = classifyRegime(prev.breadth, prev.margin);
+    if (prevRegime.id === current.id) return null;
+
+    const trend = currentBreadth === null || prev.breadth === null
+        ? null
+        : currentBreadth > prev.breadth ? '转强'
+            : currentBreadth < prev.breadth ? '转弱' : null;
+
+    if (trend === null) return `较一周前结构变化（${prevRegime.label} → ${current.label}）`;
+    return `较一周前${trend}（${prevRegime.label} → ${current.label}）`;
+}
+
+/**
+ * 矛盾：只在两种情况下写，其余返回 null —— 不硬凑。
+ * 写法是"把冲突摆出来"，不是"给个综合结论"。
+ */
+export function buildConflict(
+    baseline: BaselineItem[],
+    regime: Regime,
+    purge: PurgeFacts | null,
+): string | null {
+    const anyBull = baseline.some((b) => b.p50 > 0);
+    const allBear = baseline.length > 0 && baseline.every((b) => b.p50 < 0);
+
+    if (anyBull && purge !== null && purge.phase === 'purging') {
+        return '历史上这种走法之后多半反弹，但融资盘还在往外撤，两个信号不一致';
+    }
+    if (allBear && (regime.id === 'euphoria' || regime.id === 'mild_up' || regime.id === 'deleverage_rally')) {
+        return '今天涨得多，但历史上同类位置后续偏弱';
+    }
+    return null;
+}
+
+export interface BuildInsightArgs {
+    state: StateFacts;
+    rarity: RarityFacts | null;
+    purge: PurgeFacts | null;
+    baseline: BaselineItem[];
+    /** 当前局面连续天数（由脚本按历史算好传进来） */
+    regimeDays: number;
+    /** 5 个交易日前的广度/杠杆档位；历史不足时 null */
+    prev: PrevBuckets | null;
+}
+
+/** 五段组装。缺什么进 `degraded`，不吞。 */
+export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
+    const { state, rarity, purge, baseline, regimeDays, prev } = args;
+    const degraded: string[] = [];
+
+    if (rarity === null || rarity.windowDays < MIN_RARITY_WINDOW) degraded.push('rarity');
+    if (purge === null) degraded.push('purge');
+    if (baseline.length === 0) degraded.push('baseline');
+
+    const constraint = baseline.length === 0
+        ? `今日没有可引用的历史基线（当日档位不在任何已结论格子里）；${buildConstraint(purge)}`
+        : buildConstraint(purge);
+
+    const breadth = state.buckets.breadth ?? null;
+    const regime = classifyRegime(breadth, state.buckets.margin ?? null);
+
+    return {
+        date: state.date,
+        phenomenon: buildPhenomenon(state, rarity),
+        position: buildPosition(state.buckets),
+        regime: { ...regime, days: regimeDays },
+        shift: buildShift(regime, breadth, prev),
+        conflict: buildConflict(baseline, regime, purge),
+        metrics: {
+            up_ratio: state.upRatio,
+            limit_up: state.limitUp,
+            limit_down: state.limitDown,
+            traded: state.traded,
+            ew_ret: state.ewRet,
+            purge_drawdown: purge === null ? null : purge.drawdown,
+            purge_days: purge === null ? null : purge.episodeDays,
+            buckets: {
+                breadth: state.buckets.breadth ?? null,
+                vol: state.buckets.vol ?? null,
+                margin: state.buckets.margin ?? null,
+            },
+        },
+        baseline,
+        constraint,
+        invalidation: buildInvalidation(state),
+        degraded,
+        spec_version: state.specVersion,
+    };
+}
