@@ -8,6 +8,7 @@
  * 4. gainers[].pct_change 由 Tencent zdf 映射（toSectorFact）
  * 5. main_force 契约：fflow 为空 → net_yuan=null / history_yuan=[] / unavailable；
  *    有序列时 history_yuan 取前 20 日（不含当日）；breadth.limit_down_count 上游缺失为 null 不伪造 0
+ * 6. include_breadth=false 时不请求 fflow，main_force 为 unavailable(include_breadth=false)
  *
  * Mock 策略：路由在请求时 dynamic-import TencentSnapshotService，测试直接
  * 重赋值其 static 方法（class 静态属性可写），命中同一模块实例。
@@ -133,7 +134,9 @@ describe('GET /internal/market/sectors', () => {
 
     it('skips full-market breadth when include_breadth=false', async () => {
         // 宽度要逐股批量拉全市场（实测 ~31.7s）；V4 午报只消费 indexes/gainers/losers。
+        // fflow 与宽度同开关：关宽度时体温不可算，fflow 也不该白拉。
         let breadthCalls = 0;
+        let fflowCalls = 0;
         TencentSnapshotService.fetchIndexes = async () =>
             ([{ ts_code: '000001.SH', name: '上证指数', trade_date: '', close: 3400, pct_chg: 0.35, amount: 1e8, source: 'tushare:index_daily' }] satisfies CloseIndexFact[]);
         TencentSnapshotService.fetchMarketBreadth = async () => {
@@ -142,15 +145,31 @@ describe('GET /internal/market/sectors', () => {
         };
         TencentSnapshotService.fetchTencentBoardRank = async (_boardType, direct) =>
             ([{ code: 'BK001', name: '半导体', zdf: '3.2', zljlr: '12.3', lzg: { name: '中芯' } }]);
+        EmSnapshotService.getMainForceFflow = async () => {
+            fflowCalls += 1;
+            throw new Error('getMainForceFflow must not be called when include_breadth=false');
+        };
 
         const app = buildApp();
         const res = await call(app, '/internal/market/sectors?include_breadth=false');
 
         assert.strictEqual(res.status, 200);
-        const body = res.json as { code: number; data: { breadth: unknown; availability: { state: string } } };
+        const body = res.json as {
+            code: number;
+            data: {
+                breadth: unknown;
+                main_force: { net_yuan: number | null; history_yuan: number[]; availability: { state: string; reason?: string } };
+                availability: { state: string };
+            };
+        };
         assert.strictEqual(body.code, 200);
         assert.strictEqual(breadthCalls, 0);
+        assert.strictEqual(fflowCalls, 0); // 关宽度不拉 fflow
         assert.strictEqual(body.data.breadth, null); // 未请求 ≠ 0 家上涨
+        assert.strictEqual(body.data.main_force.net_yuan, null);
+        assert.deepEqual(body.data.main_force.history_yuan, []);
+        assert.strictEqual(body.data.main_force.availability.state, 'unavailable');
+        assert.strictEqual(body.data.main_force.availability.reason, 'include_breadth=false');
         assert.strictEqual(body.data.availability.state, 'available'); // 只统计实际请求的 3 个源
     });
 

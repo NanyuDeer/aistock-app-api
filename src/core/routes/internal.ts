@@ -1428,6 +1428,7 @@ router.get('/market/last-close-snapshot', async (_req: Request, res: Response) =
  * - 200：{ code: 200, data: { captured_at, indexes, breadth, main_force, gainers, losers, availability } }
  *   main_force: { net_yuan, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
  *   取不到时 net_yuan=null / history_yuan=[]（不返回 0，避免下游误判「资金中性」）。
+ *   fflow 与宽度同开关：`include_breadth=false` 时不请求，availability.reason='include_breadth=false'。
  *   breadth.limit_down_count：跌停家数，上游缺失为 null。
  * - 502：路由级异常
  *
@@ -1442,13 +1443,14 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
         const includeBreadth = !(
             breadthFlag === '0' || breadthFlag === 'false' || breadthFlag === 'no'
         )
-        // 全部走腾讯源；任一失败降级为 partial，不整端 502
+        // 全部走腾讯源；任一失败降级为 partial，不整端 502。
+        // fflow 与宽度同开关：关闭宽度时体温不可算，fflow 拿回来也用不上，不白付两次外网请求。
         const [indexes, breadth, gainers, losers, fflow] = await Promise.allSettled([
             TencentSnapshotService.fetchIndexes(),
             includeBreadth ? TencentSnapshotService.fetchMarketBreadth() : Promise.resolve(null),
             TencentSnapshotService.fetchTencentBoardRank('gn', 'down', 20),
             TencentSnapshotService.fetchTencentBoardRank('gn', 'up', 20),
-            EmSnapshotService.getMainForceFflow(),
+            includeBreadth ? EmSnapshotService.getMainForceFflow() : Promise.resolve([]),
         ])
         // fetchIndexes 返回 CloseIndexFact：键为 ts_code（如 "000001.SH"），归一化为 6 位 code
         const idx = (indexes.status === 'fulfilled' && Array.isArray(indexes.value))
@@ -1503,7 +1505,7 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
                   source: 'em_fflow_hs',
                   availability: {
                       state: 'unavailable' as const,
-                      reason: 'eastmoney fflow unavailable',
+                      reason: includeBreadth ? 'eastmoney fflow unavailable' : 'include_breadth=false',
                   },
               }
         const gainerRows = gainers.status === 'fulfilled' ? gainers.value.map(TencentSnapshotService.toSectorFact) : []
