@@ -1427,7 +1427,9 @@ router.get('/market/last-close-snapshot', async (_req: Request, res: Response) =
  * 盘内板块快照（午间报机会/风险候选源）。指数/宽度/涨跌板块走腾讯源，
  * 主力净额序列走东财 fflow；绕开 15:30 门禁，仅供 Python Agent 午间 12:05 调用。
  * - 200：{ code: 200, data: { captured_at, indexes, breadth, main_force, gainers, losers, availability } }
- *   main_force: { net_yuan, net_yuan_date, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
+ *   main_force: { net_yuan, net_yuan_date, history_yuan[20], source, availability }，来自东财两市 fflow；
+ *   history_yuan = 以 net_yuan_date 为右开边界的最近 20 个共同交易日，不含 net_yuan_date 本身
+ *   （与 zscore(current, history) 的 current 不重叠）。
  *   取不到时 net_yuan=null / history_yuan=[]（不返回 0，避免下游误判「资金中性」）。
  *   末日按 `shanghaiDateStr()` 校验：不是今天 → 一律 unavailable（reason=stale_fflow:<date>），
  *   绝不拿过期序列冒充当日（否则 z 算得「合法」但整体滞后一天）。
@@ -1489,7 +1491,7 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
                         : null,
             }
         }
-        // 主力净额：当日值 + 前 20 个交易日序列（同源同口径）。
+        // 主力净额：当日值 + 以当日为右开边界的前 20 个共同交易日（同源同口径，与 current 不重叠）。
         // 取不到时 net_yuan=null、history_yuan=[]，**不得返回 0**——0 会被下游当成「资金中性」。
         // 末日必须校验：今日行缺 f52 被丢弃、或两市交集吞掉今日行时，at(-1) 会变成昨日，
         // 此时 z 仍「合法」但整体滞后一天（算得对、比错了），必须降级而不是凑合。
