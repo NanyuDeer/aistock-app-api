@@ -11,6 +11,8 @@ import {
     buildPosition,
     buildShift,
     classifyRegime,
+    prevBucketsAt,
+    regimeStreak,
     type PurgeFacts,
     type StateFacts,
 } from '../marketInsight';
@@ -151,14 +153,17 @@ test('矛盾：只在两种情况下出现，其余不硬凑', () => {
     const divergence = classifyRegime(1, 0);
     const euphoria = classifyRegime(2, 2);
 
-    // 基线偏多 + 出清中 → 矛盾
-    assert.ok(buildConflict([bull], divergence, purge())!.includes('两个信号不一致'));
+    // 基线偏多 + 今天普跌 + 出清中 → 矛盾
+    assert.ok(buildConflict([bull], divergence, purge(), 0)!.includes('两个信号不一致'));
     // 出清结束（none）→ 不矛盾
-    assert.equal(buildConflict([bull], divergence, purge({ phase: 'none' })), null);
+    assert.equal(buildConflict([bull], divergence, purge({ phase: 'none' }), 0), null);
+    // 基线偏多但今天不是普跌 → 不挂这句（否则出清几十天里每天都挂）
+    assert.equal(buildConflict([bull], divergence, purge(), 1), null);
+    assert.equal(buildConflict([bull], divergence, purge(), 2), null);
     // 普涨 + 基线全负 → 矛盾
-    assert.ok(buildConflict([bear], euphoria, purge({ phase: 'none' }))!.includes('后续偏弱'));
+    assert.ok(buildConflict([bear], euphoria, purge({ phase: 'none' }), 2)!.includes('后续偏弱'));
     // 无基线 → 不矛盾
-    assert.equal(buildConflict([], euphoria, purge()), null);
+    assert.equal(buildConflict([], euphoria, purge(), 0), null);
 });
 
 test('buildInsight 带上局面与持续天数', () => {
@@ -173,4 +178,16 @@ test('buildInsight 带上局面与持续天数', () => {
     // 图要数字
     assert.equal(payload.metrics.up_ratio, 0.9652);
     assert.equal(payload.metrics.purge_drawdown, -0.2963);
+});
+
+test('连续天数与一周前档位', () => {
+    const h = [
+        { breadth: 2, margin: 1 }, { breadth: 2, margin: 1 },
+        { breadth: 0, margin: 0 }, { breadth: 0, margin: 0 },
+        { breadth: 0, margin: 0 }, { breadth: 0, margin: 0 },
+    ];
+    assert.equal(regimeStreak(h), 4);
+    assert.deepEqual(prevBucketsAt(h, 5), { breadth: 2, margin: 1 });
+    assert.equal(prevBucketsAt(h.slice(0, 3), 5), null);
+    assert.equal(regimeStreak([]), 0);
 });
