@@ -42,7 +42,7 @@ export const CALIBER_LABELS: Record<string, string> = {
     hs300: '沪深300',
 };
 
-const BUCKET_LABELS = ['低位', '中位', '高位'];
+export const BUCKET_LABELS = ['低位', '中位', '高位'];
 
 /** 中位数的 bootstrap CI 是否排除 0 —— 排除才算"有方向" */
 export function hasDirectionalMedian(cell: FrdCell): boolean {
