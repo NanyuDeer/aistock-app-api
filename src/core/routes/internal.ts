@@ -1674,7 +1674,8 @@ router.get('/analysis-reports/:type/:date', async (req: Request, res: Response) 
     try {
         const result = await pool.query(
         `SELECT id, report_type, report_date::text AS report_date, content, data_source, status,
-                generation_time_ms, model_version, created_at
+                generation_time_ms, model_version,
+                created_at AT TIME ZONE 'UTC' AS created_at
              FROM agent_analysis_reports
              WHERE report_type = $1 AND report_date = $2 AND user_id IS NULL
              LIMIT 1`,
@@ -1711,7 +1712,8 @@ router.get('/analysis-reports/:type/:date/list', async (req: Request, res: Respo
     try {
         const result = await pool.query(
             `SELECT id, report_type, report_date::text AS report_date, user_id, content, data_source, status,
-                    generation_time_ms, model_version, created_at
+                    generation_time_ms, model_version,
+                    created_at AT TIME ZONE 'UTC' AS created_at
              FROM agent_analysis_reports
              WHERE report_type = $1 AND report_date = $2
              ORDER BY created_at DESC`,
@@ -1748,7 +1750,8 @@ router.get('/analysis-reports/:type/:date/:userId', async (req: Request, res: Re
     try {
         const result = await pool.query(
             `SELECT id, report_type, report_date, content, data_source, status,
-                    generation_time_ms, model_version, created_at
+                    generation_time_ms, model_version,
+                    created_at AT TIME ZONE 'UTC' AS created_at
              FROM agent_analysis_reports
              WHERE report_type = $1 AND report_date = $2 AND user_id = $3
              LIMIT 1`,
