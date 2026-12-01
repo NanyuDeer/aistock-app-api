@@ -1,0 +1,152 @@
+/**
+ * 研判层的取数（日链脚本与回填脚本共用）。
+ *
+ * 抽出来的原因：日链每天取一天、回填一次取几十天，如果各写一套 SQL，
+ * 两边对「缺数据怎么算」「spec_version 怎么选」迟早会漂。这里只负责读，判断全在 marketInsight.ts。
+ */
+import pool from '../../core/db';
+import type { FrdCell } from './claimEmission';
+import type { PurgeFacts, RarityFacts, StateFacts } from './marketInsight';
+
+const num = (v: unknown): number | null => {
+    if (v === null || v === undefined) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+};
+
+const bucket = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+
+/** 区间内的状态（升序）；from/to 为 YYYY-MM-DD，闭区间 */
+export async function loadStates(from: string, to: string): Promise<StateFacts[]> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, traded_count, breadth_up_ratio, breadth_median_pct,
+                limit_up_count, limit_down_count, ew_ret,
+                bucket_breadth, bucket_limit, bucket_momentum, bucket_vol, bucket_margin, bucket_dispersion,
+                spec_version
+           FROM state_daily
+          WHERE trade_date BETWEEN $1::date AND $2::date
+          ORDER BY trade_date ASC`,
+        [from, to],
+    );
+    return r.rows.map((x) => ({
+        date: x.d,
+        traded: Number(x.traded_count),
+        upRatio: Number(x.breadth_up_ratio),
+        medianPct: Number(x.breadth_median_pct),
+        limitUp: Number(x.limit_up_count),
+        limitDown: Number(x.limit_down_count),
+        ewRet: Number(x.ew_ret),
+        buckets: {
+            breadth: bucket(x.bucket_breadth),
+            limit: bucket(x.bucket_limit),
+            momentum: bucket(x.bucket_momentum),
+            vol: bucket(x.bucket_vol),
+            margin: bucket(x.bucket_margin),
+            dispersion: bucket(x.bucket_dispersion),
+        },
+        specVersion: String(x.spec_version),
+    }));
+}
+
+export async function loadRarityMap(dates: string[]): Promise<Map<string, RarityFacts>> {
+    const out = new Map<string, RarityFacts>();
+    if (dates.length === 0) return out;
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, breadth_rank::float8 AS breadth_rank,
+                limit_rank::float8 AS limit_rank, window_days
+           FROM state_rarity_daily
+          WHERE trade_date = ANY($1::date[])`,
+        [dates],
+    );
+    for (const x of r.rows) {
+        out.set(x.d, {
+            breadthRank: Number(x.breadth_rank),
+            limitRank: Number(x.limit_rank),
+            windowDays: Number(x.window_days),
+        });
+    }
+    return out;
+}
+
+export async function loadPurgeMap(dates: string[]): Promise<Map<string, PurgeFacts>> {
+    const out = new Map<string, PurgeFacts>();
+    if (dates.length === 0) return out;
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
+                episode_id, episode_days, event_kind
+           FROM margin_purge_daily
+          WHERE trade_date = ANY($1::date[])`,
+        [dates],
+    );
+    for (const x of r.rows) {
+        out.set(x.d, {
+            phase: String(x.phase) as PurgeFacts['phase'],
+            drawdown: num(x.drawdown),
+            episodeId: num(x.episode_id),
+            episodeDays: num(x.episode_days),
+            eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+        });
+    }
+    return out;
+}
+
+/** ALL 段的候选格子（不筛 status/CI，筛在 marketInsight 侧规则里） */
+export async function loadCells(specVersion: string): Promise<FrdCell[]> {
+    const r = await pool.query(
+        `SELECT dim, bucket, horizon, caliber, status, n_eff,
+                p25::float8 AS p25, p50::float8 AS p50, p75::float8 AS p75,
+                prob_up::float8 AS prob_up,
+                prob_up_low::float8 AS prob_up_low, prob_up_high::float8 AS prob_up_high,
+                ci_low::float8 AS ci_low, ci_high::float8 AS ci_high,
+                date_min::text AS date_min, date_max::text AS date_max
+           FROM forward_return_dist
+          WHERE segment = 'ALL' AND horizon = 20 AND caliber = ANY($1::text[])
+            AND spec_version = $2
+          ORDER BY dim, bucket, caliber`,
+        [['ew_all', 'hs300'], specVersion],
+    );
+    return r.rows.map((x) => ({
+        dim: String(x.dim),
+        bucket: Number(x.bucket),
+        horizon: Number(x.horizon),
+        caliber: String(x.caliber),
+        status: String(x.status),
+        nEff: Number(x.n_eff),
+        p25: Number(x.p25),
+        p50: Number(x.p50),
+        p75: Number(x.p75),
+        probUp: Number(x.prob_up),
+        probUpLow: num(x.prob_up_low),
+        probUpHigh: num(x.prob_up_high),
+        ciLow: num(x.ci_low),
+        ciHigh: num(x.ci_high),
+        dateMin: String(x.date_min),
+        dateMax: String(x.date_max),
+    }));
+}
+
+export interface BucketRow { date: string; breadth: number | null; margin: number | null }
+
+/** 截至 untilDate 的全部档位序列（升序）——只为算「连续几天」和「一周前」 */
+export async function loadBucketSeries(untilDate: string): Promise<BucketRow[]> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, bucket_breadth, bucket_margin
+           FROM state_daily WHERE trade_date <= $1::date
+          ORDER BY trade_date ASC`,
+        [untilDate],
+    );
+    return r.rows.map((x) => ({
+        date: x.d,
+        breadth: bucket(x.bucket_breadth),
+        margin: bucket(x.bucket_margin),
+    }));
+}
+
+/** 把序列截到某一天（含），只留最近 window 条 */
+export function seriesUpTo(series: BucketRow[], date: string, window = 61): Array<{ breadth: number | null; margin: number | null }> {
+    let end = series.length - 1;
+    while (end >= 0 && series[end].date > date) end -= 1;
+    if (end < 0) return [];
+    const start = Math.max(0, end - window + 1);
+    return series.slice(start, end + 1).map((p) => ({ breadth: p.breadth, margin: p.margin }));
+}
