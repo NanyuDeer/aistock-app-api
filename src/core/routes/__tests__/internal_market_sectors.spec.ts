@@ -6,6 +6,8 @@
  * 2. indexes[] 上游缺 close 时输出 null（不得缺键、不得用 pct_chg 反推）
  * 3. breadth.advance_ratio 由 advance_count/total_count 现算
  * 4. gainers[].pct_change 由 Tencent zdf 映射（toSectorFact）
+ * 5. main_force 契约：fflow 为空 → net_yuan=null / history_yuan=[] / unavailable；
+ *    有序列时 history_yuan 取前 20 日（不含当日）；breadth.limit_down_count 上游缺失为 null 不伪造 0
  *
  * Mock 策略：路由在请求时 dynamic-import TencentSnapshotService，测试直接
  * 重赋值其 static 方法（class 静态属性可写），命中同一模块实例。

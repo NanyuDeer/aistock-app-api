@@ -1423,8 +1423,8 @@ router.get('/market/last-close-snapshot', async (_req: Request, res: Response) =
 
 /**
  * GET /internal/market/sectors
- * 盘内板块快照（午间报机会/风险候选源）。腾讯源，绕开 15:30 门禁，
- * 仅供 Python Agent 午间 12:05 调用；不触碰东方财富。
+ * 盘内板块快照（午间报机会/风险候选源）。指数/宽度/涨跌板块走腾讯源，
+ * 主力净额序列走东财 fflow；绕开 15:30 门禁，仅供 Python Agent 午间 12:05 调用。
  * - 200：{ code: 200, data: { captured_at, indexes, breadth, main_force, gainers, losers, availability } }
  *   main_force: { net_yuan, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
  *   取不到时 net_yuan=null / history_yuan=[]（不返回 0，避免下游误判「资金中性」）。

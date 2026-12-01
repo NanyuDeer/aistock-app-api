@@ -250,28 +250,18 @@ export class EmSnapshotService {
      */
     static async getMainForceFflow(days = 30): Promise<{ date: string; netYuan: number }[]> {
         const fetchOne = async (secid: string): Promise<FflowSeries> => {
-            const url = new URL('https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get')
-            url.searchParams.set('secid', secid)
-            url.searchParams.set('fields1', 'f1,f2,f3,f7')
-            url.searchParams.set('fields2', 'f51,f52')
-            url.searchParams.set('klt', '101')
-            url.searchParams.set('lmt', String(days))
+            const url = buildFflowUrl(secid, days)
             await eastmoneyThrottler.throttle()
             const res = await sessionFetch(url.toString(), { headers: EASTMONEY_HEADERS })
             if (!res.ok) throw new Error(`eastmoney fflow HTTP ${res.status}`)
             const json = (await res.json()) as { data?: { klines?: string[] } }
-            const out: FflowSeries = {}
-            for (const row of json?.data?.klines ?? []) {
-                const [date, net] = row.split(',')
-                const value = Number(net)
-                if (date && Number.isFinite(value)) out[date] = value
-            }
-            return out
+            return parseFflowKlines(json?.data?.klines ?? [])
         }
         try {
             const [sh, sz] = await Promise.all([fetchOne('1.000001'), fetchOne('0.399001')])
             return combineFflowSeries(sh, sz)
-        } catch {
+        } catch (err) {
+            console.warn('[EmSnapshot] fflow 取数失败:', err instanceof Error ? err.message : err)
             return []
         }
     }
@@ -348,6 +338,35 @@ export class EmSnapshotService {
 
 /** 单市主力净额序列：日期 → 净额（元）。 */
 export type FflowSeries = Record<string, number>
+
+/**
+ * 构造东财 fflow 日序列 URL。
+ * `fields2` 必须只剩 f51,f52：多带 f53~f56 时接口只回 1 条，序列直接作废。
+ */
+export function buildFflowUrl(secid: string, days: number): URL {
+    const url = new URL('https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get')
+    url.searchParams.set('secid', secid)
+    url.searchParams.set('fields1', 'f1,f2,f3,f7')
+    url.searchParams.set('fields2', 'f51,f52')
+    url.searchParams.set('klt', '101')
+    url.searchParams.set('lmt', String(days))
+    return url
+}
+
+/**
+ * 解析 fflow klines（`"日期,净额"`）为日期 → 净额（元）。
+ * 缺失净额（`"2026-12-01,"` / `"bad"`）整行丢弃：`Number('')` 会给出 0，
+ * 塞进序列就是伪造「资金中性」，会直接污染 20 日 z —— 必须用 toFiniteNumber 挡掉。
+ */
+export function parseFflowKlines(klines: string[]): FflowSeries {
+    const out: FflowSeries = {}
+    for (const row of klines) {
+        const [date, net] = row.split(',')
+        const value = toFiniteNumber(net)
+        if (date && value !== null) out[date] = value
+    }
+    return out
+}
 
 /**
  * 两市序列按日期对齐求和（只保留双方都有的交易日），升序返回。
