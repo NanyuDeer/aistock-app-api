@@ -7,7 +7,9 @@
  * 3. breadth.advance_ratio 由 advance_count/total_count 现算
  * 4. gainers[].pct_change 由 Tencent zdf 映射（toSectorFact）
  * 5. main_force 契约：fflow 为空 → net_yuan=null / history_yuan=[] / unavailable；
- *    有序列时 history_yuan 取前 20 日（不含当日）；breadth.limit_down_count 上游缺失为 null 不伪造 0
+ *    有序列时 net_yuan_date 透出末日、history_yuan 取前 20 日（不含当日）；
+ *    末日非今天（序列滞后）→ 仍为 unavailable(reason=stale_fflow:<date>)，不拿过期序列冒充当日；
+ *    breadth.limit_down_count 上游缺失为 null 不伪造 0
  *
  * Mock 策略：路由在请求时 dynamic-import TencentSnapshotService，测试直接
  * 重赋值其 static 方法（class 静态属性可写），命中同一模块实例。
@@ -23,6 +25,7 @@ import redis from '../../redis';
 import internalRouter from '../internal';
 import { TencentSnapshotService } from '../../../modules/quote/TencentSnapshotService';
 import { EmSnapshotService } from '../../../modules/quote/EmSnapshotService';
+import { shanghaiDateStr } from '../../../shared/utils/shanghaiTime';
 import type { CloseIndexFact } from '../../../modules/quote/MarketSnapshotService';
 
 const INTERNAL_TOKEN =
@@ -205,9 +208,10 @@ describe('GET /internal/market/sectors', () => {
             data: {
                 main_force: {
                     net_yuan: number | null;
+                    net_yuan_date: string | null;
                     history_yuan: number[];
                     source: string;
-                    availability: { state: string };
+                    availability: { state: string; reason?: string };
                 };
                 breadth: { limit_down_count: number | null };
             };
@@ -219,21 +223,39 @@ describe('GET /internal/market/sectors', () => {
         assert.strictEqual(res.status, 200);
         const body = res.json as MainForceBody;
         assert.strictEqual(body.data.main_force.net_yuan, null);
+        assert.strictEqual(body.data.main_force.net_yuan_date, null);
         assert.deepEqual(body.data.main_force.history_yuan, []);
         assert.strictEqual(body.data.main_force.source, 'em_fflow_hs');
         assert.strictEqual(body.data.main_force.availability.state, 'unavailable');
         // 上游 breadth 无 limit_down_count：必须 null，不得伪造 0
         assert.strictEqual(body.data.breadth.limit_down_count, null);
 
-        // ② fflow 有序列 → 当日值取最后一天，history 为其前 20 个交易日（不含当日）
-        const rows = Array.from({ length: 25 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, netYuan: (i - 12) * 1e8 }));
+        // ② fflow 末日=今天 → 当日值取最后一天，history 为其前 20 个交易日（不含当日）
+        const today = shanghaiDateStr();
+        const rows = [
+            ...Array.from({ length: 24 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, netYuan: (i - 12) * 1e8 })),
+            { date: today, netYuan: 7e8 },
+        ];
         EmSnapshotService.getMainForceFflow = async () => rows;
         const res2 = await call(buildApp(), '/internal/market/sectors');
         assert.strictEqual(res2.status, 200);
         const body2 = res2.json as MainForceBody;
-        assert.strictEqual(body2.data.main_force.net_yuan, rows[24].netYuan);
+        assert.strictEqual(body2.data.main_force.net_yuan, 7e8);
+        assert.strictEqual(body2.data.main_force.net_yuan_date, today);
         assert.deepEqual(body2.data.main_force.history_yuan, rows.slice(-21, -1).map((r) => r.netYuan));
         assert.strictEqual(body2.data.main_force.history_yuan.length, 20);
         assert.strictEqual(body2.data.main_force.availability.state, 'available');
+
+        // ③ fflow 末日=昨天（当日行缺 f52 或两市交集吞掉今日）→ 必须降级，不得拿过期序列冒充当日
+        const staleRows = Array.from({ length: 25 }, (_, i) => ({ date: `2020-01-${String(i + 1).padStart(2, '0')}`, netYuan: -(i + 1) * 1e8 }));
+        EmSnapshotService.getMainForceFflow = async () => staleRows;
+        const res3 = await call(buildApp(), '/internal/market/sectors');
+        assert.strictEqual(res3.status, 200);
+        const body3 = res3.json as MainForceBody;
+        assert.strictEqual(body3.data.main_force.net_yuan, null);
+        assert.deepEqual(body3.data.main_force.history_yuan, []);
+        assert.strictEqual(body3.data.main_force.net_yuan_date, '2020-01-25'); // 保留原值供审计
+        assert.strictEqual(body3.data.main_force.availability.state, 'unavailable');
+        assert.ok(body3.data.main_force.availability.reason?.startsWith('stale_fflow:'));
     });
 });

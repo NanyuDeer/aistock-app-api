@@ -39,6 +39,7 @@ import {
     type VitalityDisplay,
 } from '../../modules/monitor/EventImpactVitalityService'
 import { isValidAShareSymbol } from '../../shared/utils/validator'
+import { shanghaiDateStr } from '../../shared/utils/shanghaiTime'
 import { isValidTagCode } from '../../shared/utils/validator'
 import { TradingCalendarService } from '../../shared/utils/TradingCalendarService'
 import { verifyJwt } from '../../shared/utils/jwt'
@@ -1426,8 +1427,10 @@ router.get('/market/last-close-snapshot', async (_req: Request, res: Response) =
  * 盘内板块快照（午间报机会/风险候选源）。指数/宽度/涨跌板块走腾讯源，
  * 主力净额序列走东财 fflow；绕开 15:30 门禁，仅供 Python Agent 午间 12:05 调用。
  * - 200：{ code: 200, data: { captured_at, indexes, breadth, main_force, gainers, losers, availability } }
- *   main_force: { net_yuan, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
+ *   main_force: { net_yuan, net_yuan_date, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
  *   取不到时 net_yuan=null / history_yuan=[]（不返回 0，避免下游误判「资金中性」）。
+ *   末日按 `shanghaiDateStr()` 校验：不是今天 → 一律 unavailable（reason=stale_fflow:<date>），
+ *   绝不拿过期序列冒充当日（否则 z 算得「合法」但整体滞后一天）。
  *   breadth.limit_down_count：跌停家数，上游缺失为 null。
  * - 502：路由级异常
  *
@@ -1488,22 +1491,30 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
         }
         // 主力净额：当日值 + 前 20 个交易日序列（同源同口径）。
         // 取不到时 net_yuan=null、history_yuan=[]，**不得返回 0**——0 会被下游当成「资金中性」。
+        // 末日必须校验：今日行缺 f52 被丢弃、或两市交集吞掉今日行时，at(-1) 会变成昨日，
+        // 此时 z 仍「合法」但整体滞后一天（算得对、比错了），必须降级而不是凑合。
+        const today = shanghaiDateStr()
         const fflowRows = fflow.status === 'fulfilled' ? fflow.value : []
         const lastFflow = fflowRows.at(-1)
-        const mainForce = lastFflow
+        const fresh = lastFflow !== undefined && lastFflow.date === today
+        const mainForce = fresh
             ? {
                   net_yuan: lastFflow.netYuan,
+                  net_yuan_date: lastFflow.date,
                   history_yuan: fflowRows.slice(-21, -1).map((r) => r.netYuan),
                   source: 'em_fflow_hs',
                   availability: { state: 'available' as const },
               }
             : {
                   net_yuan: null,
+                  net_yuan_date: lastFflow?.date ?? null,
                   history_yuan: [],
                   source: 'em_fflow_hs',
                   availability: {
                       state: 'unavailable' as const,
-                      reason: 'eastmoney fflow unavailable',
+                      reason: lastFflow
+                          ? `stale_fflow:${lastFflow.date}`
+                          : 'eastmoney fflow unavailable',
                   },
               }
         const gainerRows = gainers.status === 'fulfilled' ? gainers.value.map(TencentSnapshotService.toSectorFact) : []
