@@ -47,6 +47,7 @@ import { isTokenRevoked, REVOKED_MESSAGE, extractTokenFromRequest } from '../../
 // 与 brief 中 verbatim 路由代码一致；MarketSnapshotUnavailableError 用 instanceof 判别 409 分支。
 import * as MarketSnapshotService from '../../modules/quote/MarketSnapshotService'
 import { MarketSnapshotUnavailableError } from '../../modules/quote/MarketSnapshotService'
+import { EmSnapshotService } from '../../modules/quote/EmSnapshotService'
 import { MAX_SYMBOLS } from '../../modules/quote/indexController'
 import { getIndexMap, resolveBoardName, getBoardDailyRange } from '../../modules/quote/ThsBoardService'
 import { fearGreedInternalRouter } from '../../modules/fear-greed/internalMirror'
@@ -1424,7 +1425,10 @@ router.get('/market/last-close-snapshot', async (_req: Request, res: Response) =
  * GET /internal/market/sectors
  * 盘内板块快照（午间报机会/风险候选源）。腾讯源，绕开 15:30 门禁，
  * 仅供 Python Agent 午间 12:05 调用；不触碰东方财富。
- * - 200：{ code: 200, data: { captured_at, indexes, breadth, gainers, losers, availability } }
+ * - 200：{ code: 200, data: { captured_at, indexes, breadth, main_force, gainers, losers, availability } }
+ *   main_force: { net_yuan, history_yuan[20], source, availability }，东财两市 fflow 当日值 + 前 20 交易日序列；
+ *   取不到时 net_yuan=null / history_yuan=[]（不返回 0，避免下游误判「资金中性」）。
+ *   breadth.limit_down_count：跌停家数，上游缺失为 null。
  * - 502：路由级异常
  *
  * `include_breadth=false`（或 0/no）：跳过全市场宽度。宽度要对全市场逐股批量拉
@@ -1439,11 +1443,12 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
             breadthFlag === '0' || breadthFlag === 'false' || breadthFlag === 'no'
         )
         // 全部走腾讯源；任一失败降级为 partial，不整端 502
-        const [indexes, breadth, gainers, losers] = await Promise.allSettled([
+        const [indexes, breadth, gainers, losers, fflow] = await Promise.allSettled([
             TencentSnapshotService.fetchIndexes(),
             includeBreadth ? TencentSnapshotService.fetchMarketBreadth() : Promise.resolve(null),
             TencentSnapshotService.fetchTencentBoardRank('gn', 'down', 20),
             TencentSnapshotService.fetchTencentBoardRank('gn', 'up', 20),
+            EmSnapshotService.getMainForceFflow(),
         ])
         // fetchIndexes 返回 CloseIndexFact：键为 ts_code（如 "000001.SH"），归一化为 6 位 code
         const idx = (indexes.status === 'fulfilled' && Array.isArray(indexes.value))
@@ -1462,10 +1467,11 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
             advance_ratio: number | null
             avg_change_pct: number | null
             total_amount_yuan: number | null
+            limit_down_count: number | null
         } | null = null
         if (includeBreadth) {
             const breadthRaw = breadth.status === 'fulfilled' && breadth.value && typeof breadth.value === 'object'
-                ? ((breadth.value as { breadth?: { advance_count?: number; total_count?: number; avg_change_pct?: number; total_amount_yuan?: number } }).breadth ?? {})
+                ? ((breadth.value as { breadth?: { advance_count?: number; total_count?: number; avg_change_pct?: number; total_amount_yuan?: number; limit_down_count?: number } }).breadth ?? {})
                 : {}
             const advanceN = Number(breadthRaw.advance_count ?? 0)
             const totalN = Number(breadthRaw.total_count ?? 0)
@@ -1474,8 +1480,32 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
                 avg_change_pct: breadthRaw.avg_change_pct ?? null,
                 total_amount_yuan:
                     typeof breadthRaw.total_amount_yuan === 'number' ? breadthRaw.total_amount_yuan : null,
+                limit_down_count:
+                    typeof breadthRaw.limit_down_count === 'number'
+                        ? breadthRaw.limit_down_count
+                        : null,
             }
         }
+        // 主力净额：当日值 + 前 20 个交易日序列（同源同口径）。
+        // 取不到时 net_yuan=null、history_yuan=[]，**不得返回 0**——0 会被下游当成「资金中性」。
+        const fflowRows = fflow.status === 'fulfilled' ? fflow.value : []
+        const lastFflow = fflowRows.at(-1)
+        const mainForce = lastFflow
+            ? {
+                  net_yuan: lastFflow.netYuan,
+                  history_yuan: fflowRows.slice(-21, -1).map((r) => r.netYuan),
+                  source: 'em_fflow_hs',
+                  availability: { state: 'available' as const },
+              }
+            : {
+                  net_yuan: null,
+                  history_yuan: [],
+                  source: 'em_fflow_hs',
+                  availability: {
+                      state: 'unavailable' as const,
+                      reason: 'eastmoney fflow unavailable',
+                  },
+              }
         const gainerRows = gainers.status === 'fulfilled' ? gainers.value.map(TencentSnapshotService.toSectorFact) : []
         const loserRows = losers.status === 'fulfilled' ? losers.value.map(TencentSnapshotService.toSectorFact) : []
         // availability 只统计本次实际请求的源；关闭宽度后不应因少一个源恒为 partial。
@@ -1494,6 +1524,7 @@ router.get('/market/sectors', async (req: Request, res: Response) => {
                 captured_at: new Date().toISOString(),
                 indexes: idx,
                 breadth: breadthData,
+                main_force: mainForce,
                 gainers: gainerRows,
                 losers: loserRows,
                 availability,

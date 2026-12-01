@@ -241,6 +241,41 @@ export class EmSnapshotService {
         }
     }
 
+    /**
+     * 拉取两市大盘资金流日序列（主力净额，元）。
+     *
+     * 东财 fflow 的字段坑：`fields2` 必须**只带 f51,f52**；带上 f53~f56 时接口只回 1 条，
+     * 序列就废了。返回按日期对齐的两市合计序列（升序）；取不到返回空数组，
+     * 调用方据此判「z 不可用」，不得用 0 或单市数据兜底。
+     */
+    static async getMainForceFflow(days = 30): Promise<{ date: string; netYuan: number }[]> {
+        const fetchOne = async (secid: string): Promise<FflowSeries> => {
+            const url = new URL('https://push2his.eastmoney.com/api/qt/stock/fflow/kline/get')
+            url.searchParams.set('secid', secid)
+            url.searchParams.set('fields1', 'f1,f2,f3,f7')
+            url.searchParams.set('fields2', 'f51,f52')
+            url.searchParams.set('klt', '101')
+            url.searchParams.set('lmt', String(days))
+            await eastmoneyThrottler.throttle()
+            const res = await sessionFetch(url.toString(), { headers: EASTMONEY_HEADERS })
+            if (!res.ok) throw new Error(`eastmoney fflow HTTP ${res.status}`)
+            const json = (await res.json()) as { data?: { klines?: string[] } }
+            const out: FflowSeries = {}
+            for (const row of json?.data?.klines ?? []) {
+                const [date, net] = row.split(',')
+                const value = Number(net)
+                if (date && Number.isFinite(value)) out[date] = value
+            }
+            return out
+        }
+        try {
+            const [sh, sz] = await Promise.all([fetchOne('1.000001'), fetchOne('0.399001')])
+            return combineFflowSeries(sh, sz)
+        } catch {
+            return []
+        }
+    }
+
     /** 拉取单个涨跌停/炸板池。pool 为空数组不算失败（当日可能确实为 0）。 */
     private static async fetchPool(
         endpoint: 'getTopicZTPool' | 'getTopicDTPool' | 'getTopicZBPool',
@@ -309,4 +344,19 @@ export class EmSnapshotService {
         }
         return null;
     }
+}
+
+/** 单市主力净额序列：日期 → 净额（元）。 */
+export type FflowSeries = Record<string, number>
+
+/**
+ * 两市序列按日期对齐求和（只保留双方都有的交易日），升序返回。
+ * 为什么不拼接单市：沪或深任一缺失会让 z 值失真，宁可少一天也不拼半条序列。
+ */
+export function combineFflowSeries(
+    sh: FflowSeries,
+    sz: FflowSeries,
+): { date: string; netYuan: number }[] {
+    const dates = Object.keys(sh).filter((d) => d in sz).sort()
+    return dates.map((date) => ({ date, netYuan: sh[date] + sz[date] }))
 }

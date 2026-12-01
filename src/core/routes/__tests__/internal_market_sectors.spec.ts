@@ -9,8 +9,10 @@
  *
  * Mock 策略：路由在请求时 dynamic-import TencentSnapshotService，测试直接
  * 重赋值其 static 方法（class 静态属性可写），命中同一模块实例。
+ * EmSnapshotService 是静态 import（fflow 取数），同样重赋值其 static 方法，
+ * 保证全部用例不触网。
  */
-import { describe, it, after, afterEach } from 'node:test';
+import { describe, it, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -18,6 +20,7 @@ import express, { type Express } from 'express';
 import redis from '../../redis';
 import internalRouter from '../internal';
 import { TencentSnapshotService } from '../../../modules/quote/TencentSnapshotService';
+import { EmSnapshotService } from '../../../modules/quote/EmSnapshotService';
 import type { CloseIndexFact } from '../../../modules/quote/MarketSnapshotService';
 
 const INTERNAL_TOKEN =
@@ -83,15 +86,23 @@ const ORIG = {
     fetchIndexes: TencentSnapshotService.fetchIndexes,
     fetchMarketBreadth: TencentSnapshotService.fetchMarketBreadth,
     fetchTencentBoardRank: TencentSnapshotService.fetchTencentBoardRank,
+    getMainForceFflow: EmSnapshotService.getMainForceFflow,
 };
+
+// 默认 stub：fflow 空序列（= 东财不可用），所有用例都不触网。
+before(() => {
+    EmSnapshotService.getMainForceFflow = async () => [];
+});
 
 afterEach(() => {
     TencentSnapshotService.fetchIndexes = ORIG.fetchIndexes;
     TencentSnapshotService.fetchMarketBreadth = ORIG.fetchMarketBreadth;
     TencentSnapshotService.fetchTencentBoardRank = ORIG.fetchTencentBoardRank;
+    EmSnapshotService.getMainForceFflow = async () => [];
 });
 
 after(() => {
+    EmSnapshotService.getMainForceFflow = ORIG.getMainForceFflow;
     // 防进程挂起：redis.disconnect()（CacheService 在模块加载时创建未 unref 的 setInterval）
     redis.disconnect();
 });
@@ -176,5 +187,51 @@ describe('GET /internal/market/sectors', () => {
         const body = res.json as { code: number; data: { availability: { state: string } } };
         assert.strictEqual(body.code, 200);
         assert.strictEqual(body.data.availability.state, 'partial');
+    });
+
+    it('exposes main_force series contract and never fabricates limit_down_count', async () => {
+        // 节奏大师消费：main_force = 当日主力净额 + 前 20 个交易日序列（算 20 日 z 值）；
+        // breadth.limit_down_count = 跌停家数（算「市场体温」恐慌项），上游缺失必须 null 而非 0。
+        TencentSnapshotService.fetchIndexes = async () =>
+            ([{ ts_code: '000001.SH', name: '上证指数', trade_date: '', close: 3400, pct_chg: 0.35, amount: 1e8, source: 'tushare:index_daily' }] satisfies CloseIndexFact[]);
+        TencentSnapshotService.fetchMarketBreadth = async () =>
+            ({ breadth: { total_count: 5000, advance_count: 3100, avg_change_pct: 0.4 } as never, availability: { state: 'available' } }); // 上游未给 limit_down_count
+        TencentSnapshotService.fetchTencentBoardRank = async (_boardType, direct) =>
+            ([{ code: 'BK001', name: '半导体', zdf: '3.2', zljlr: '12.3', lzg: { name: '中芯' } }]);
+
+        interface MainForceBody {
+            data: {
+                main_force: {
+                    net_yuan: number | null;
+                    history_yuan: number[];
+                    source: string;
+                    availability: { state: string };
+                };
+                breadth: { limit_down_count: number | null };
+            };
+        }
+
+        // ① fflow 取不到 → 显式 unavailable，net_yuan=null、history_yuan=[]（不是 0）
+        EmSnapshotService.getMainForceFflow = async () => [];
+        const res = await call(buildApp(), '/internal/market/sectors');
+        assert.strictEqual(res.status, 200);
+        const body = res.json as MainForceBody;
+        assert.strictEqual(body.data.main_force.net_yuan, null);
+        assert.deepEqual(body.data.main_force.history_yuan, []);
+        assert.strictEqual(body.data.main_force.source, 'em_fflow_hs');
+        assert.strictEqual(body.data.main_force.availability.state, 'unavailable');
+        // 上游 breadth 无 limit_down_count：必须 null，不得伪造 0
+        assert.strictEqual(body.data.breadth.limit_down_count, null);
+
+        // ② fflow 有序列 → 当日值取最后一天，history 为其前 20 个交易日（不含当日）
+        const rows = Array.from({ length: 25 }, (_, i) => ({ date: `2026-11-${String(i + 1).padStart(2, '0')}`, netYuan: (i - 12) * 1e8 }));
+        EmSnapshotService.getMainForceFflow = async () => rows;
+        const res2 = await call(buildApp(), '/internal/market/sectors');
+        assert.strictEqual(res2.status, 200);
+        const body2 = res2.json as MainForceBody;
+        assert.strictEqual(body2.data.main_force.net_yuan, rows[24].netYuan);
+        assert.deepEqual(body2.data.main_force.history_yuan, rows.slice(-21, -1).map((r) => r.netYuan));
+        assert.strictEqual(body2.data.main_force.history_yuan.length, 20);
+        assert.strictEqual(body2.data.main_force.availability.state, 'available');
     });
 });
