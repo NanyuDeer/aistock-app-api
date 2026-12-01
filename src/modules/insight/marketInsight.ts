@@ -249,23 +249,52 @@ export function buildShift(
 
 /**
  * 矛盾：只在两种情况下写，其余返回 null —— 不硬凑。
- * 写法是"把冲突摆出来"，不是"给个综合结论"。
+ *
+ * 【为什么第一条要加「今天是普跌」】
+ *   出清可能持续几十天，如果只看"基线偏多 + 还在出清"，每天都会挂同一句话，
+ *   那就成了墙纸。基线说的是"这种跌法之后"，所以只有**今天真的跌得广**时它才成立。
  */
 export function buildConflict(
     baseline: BaselineItem[],
     regime: Regime,
     purge: PurgeFacts | null,
+    breadth: number | null,
 ): string | null {
     const anyBull = baseline.some((b) => b.p50 > 0);
     const allBear = baseline.length > 0 && baseline.every((b) => b.p50 < 0);
 
-    if (anyBull && purge !== null && purge.phase === 'purging') {
-        return '历史上这种走法之后多半反弹，但融资盘还在往外撤，两个信号不一致';
+    if (anyBull && breadth === 0 && purge !== null && purge.phase === 'purging') {
+        return '历史上这种跌法之后多半反弹，但融资盘还在往外撤，两个信号不一致';
     }
     if (allBear && (regime.id === 'euphoria' || regime.id === 'mild_up' || regime.id === 'deleverage_rally')) {
         return '今天涨得多，但历史上同类位置后续偏弱';
     }
     return null;
+}
+
+export interface HistoryPoint {
+    breadth: number | null;
+    margin: number | null;
+}
+
+/** 当前局面连续了多少个交易日（history 升序，末位为当天） */
+export function regimeStreak(history: HistoryPoint[]): number {
+    if (history.length === 0) return 0;
+    const last = history[history.length - 1];
+    const current = classifyRegime(last.breadth, last.margin).id;
+    let days = 0;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        if (classifyRegime(history[i].breadth, history[i].margin).id !== current) break;
+        days += 1;
+    }
+    return days;
+}
+
+/** 若干个交易日前的档位；历史不足返回 null */
+export function prevBucketsAt(history: HistoryPoint[], back = 5): PrevBuckets | null {
+    const i = history.length - 1 - back;
+    if (i < 0) return null;
+    return { breadth: history[i].breadth, margin: history[i].margin };
 }
 
 export interface BuildInsightArgs {
@@ -301,7 +330,7 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
         position: buildPosition(state.buckets),
         regime: { ...regime, days: regimeDays },
         shift: buildShift(regime, breadth, prev),
-        conflict: buildConflict(baseline, regime, purge),
+        conflict: buildConflict(baseline, regime, purge, breadth),
         metrics: {
             up_ratio: state.upRatio,
             limit_up: state.limitUp,
