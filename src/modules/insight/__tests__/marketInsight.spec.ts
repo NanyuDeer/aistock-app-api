@@ -191,3 +191,86 @@ test('连续天数与一周前档位', () => {
     assert.equal(prevBucketsAt(h.slice(0, 3), 5), null);
     assert.equal(regimeStreak([]), 0);
 });
+
+// ---------------------------------------------------------------- 溯源（I0 契约冻结）
+
+function fullInsight() {
+    return buildInsight({
+        state: state(),
+        rarity,
+        purge: purge(),
+        baseline: [buildBaselineItem(cell())],
+        regimeDays: 6,
+        prev: { breadth: 1, margin: 0 },
+    });
+}
+
+test('溯源四件套：data_cutoff / as_of / snapshot_id / provenance 都在', () => {
+    const insight = fullInsight();
+    assert.equal(insight.data_cutoff, '2026-11-30');
+    // as_of 由 data_cutoff 派生，不读系统时钟 —— 同一天重跑必须逐字相同
+    assert.equal(insight.as_of, '2026-11-30T15:00:00+08:00');
+    assert.equal(insight.snapshot_id, 'state_daily:2026-11-30@v1');
+    assert.equal(insight.provenance.state.table, 'state_daily');
+    assert.equal(insight.provenance.state.spec_version, 'v1');
+});
+
+test('溯源可复现：buildInsight 不依赖运行时刻', () => {
+    const a = fullInsight();
+    const b = fullInsight();
+    assert.deepEqual(a, b);
+});
+
+test('每条基线指回格子与样本窗口（「过去十年」到底是哪十年）', () => {
+    const insight = fullInsight();
+    assert.equal(insight.baseline.length, 1);
+    assert.deepEqual(insight.provenance.claims, [
+        {
+            cell: insight.baseline[0].cell,
+            date_min: '2016-01-04',
+            date_max: '2026-10-31',
+            n_eff: 109,
+        },
+    ]);
+    // 窗口必须从 cell 透传到 baseline 条目上，而不是只留在 provenance 里
+    assert.equal(insight.baseline[0].date_min, '2016-01-04');
+    assert.equal(insight.baseline[0].date_max, '2026-10-31');
+});
+
+test('出清缺失：provenance.purge 为 null 且 degraded 里说明', () => {
+    const insight = buildInsight({
+        state: state(),
+        rarity,
+        purge: null,
+        baseline: [buildBaselineItem(cell())],
+        regimeDays: 3,
+        prev: null,
+    });
+    assert.equal(insight.provenance.purge, null);
+    assert.ok(insight.degraded.includes('purge'));
+});
+
+test('出清存在：provenance.purge 带回合与事件类型', () => {
+    const insight = fullInsight();
+    assert.deepEqual(insight.provenance.purge, {
+        table: 'margin_purge_daily',
+        trade_date: '2026-11-30',
+        phase: 'purging',
+        episode_id: 19,
+        episode_days: 90,
+        event_kind: null,
+    });
+});
+
+test('无基线：claims 为空数组，不造假条目', () => {
+    const insight = buildInsight({
+        state: state(),
+        rarity,
+        purge: purge(),
+        baseline: [],
+        regimeDays: 1,
+        prev: null,
+    });
+    assert.deepEqual(insight.provenance.claims, []);
+    assert.ok(insight.degraded.includes('baseline'));
+});

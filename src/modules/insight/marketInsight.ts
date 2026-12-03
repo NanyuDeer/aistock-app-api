@@ -52,6 +52,37 @@ export interface BaselineItem {
     p50: number;
     p75: number;
     prob_up: number;
+    /** 这一格样本的起止日：溯源用（「过去十年 42 次」具体是哪段十年） */
+    date_min: string;
+    date_max: string;
+}
+
+/** 基线溯源：每一条基线指回它所在的格子与样本窗口 */
+export interface BaselineProvenance {
+    cell: string;
+    date_min: string;
+    date_max: string;
+    n_eff: number;
+}
+
+/**
+ * 结论溯源（新链 §5.2：每条结论要能指回具体行）。
+ *
+ * 三块对应三条输入腿：状态（state_daily）/ 基线（forward_return_dist 格子）/ 出清
+ * （margin_purge_daily）。缺腿时为 null，并在 `degraded` 里说缺什么——不留空壳对象，
+ * 因为 `{phase: null}` 会被读成「有数据但没状态」。
+ */
+export interface InsightProvenance {
+    state: { table: 'state_daily'; trade_date: string; spec_version: string };
+    claims: BaselineProvenance[];
+    purge: {
+        table: 'margin_purge_daily';
+        trade_date: string;
+        phase: PurgeFacts['phase'];
+        episode_id: number | null;
+        episode_days: number | null;
+        event_kind: PurgeFacts['eventKind'];
+    } | null;
 }
 
 export interface MarketInsightPayload {
@@ -87,6 +118,17 @@ export interface MarketInsightPayload {
     /** 本次缺失的输入：rarity / purge / baseline。缺失不阻断，但必须说出来 */
     degraded: string[];
     spec_version: string;
+    /**
+     * 数据口径截止（= 状态行的交易日）。**不得**用系统当前时间替代：
+     * 这张卡描述的是「截至 data_cutoff」的位置，不是「跑脚本那一刻」。
+     */
+    data_cutoff: string;
+    /** 口径时间：收盘后口径恒为当日 15:00（+08:00），由 data_cutoff 派生，可复现 */
+    as_of: string;
+    /** 输入快照身份：state_daily 同一天同一 spec_version 才算同一份输入 */
+    snapshot_id: string;
+    /** 结论溯源：状态 / 基线格子 / 出清三块 */
+    provenance: InsightProvenance;
 }
 
 const BREADTH_WORDS = ['窄', '中性', '极宽'];
@@ -146,6 +188,8 @@ export function buildBaselineItem(cell: FrdCell): BaselineItem {
         p50: cell.p50,
         p75: cell.p75,
         prob_up: cell.probUp,
+        date_min: cell.dateMin,
+        date_max: cell.dateMax,
     };
 }
 
@@ -350,5 +394,56 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
         invalidation: buildInvalidation(state),
         degraded,
         spec_version: state.specVersion,
+        data_cutoff: state.date,
+        as_of: closeAsOf(state.date),
+        snapshot_id: snapshotId(state),
+        provenance: buildProvenance(state, purge, baseline),
+    };
+}
+
+/**
+ * 收盘口径时间：由 data_cutoff 派生，**不读系统时钟**。
+ *
+ * 为什么写死 15:00 而不是记「脚本跑完的时刻」：这张卡是收盘口径的结论（状态行的
+ * 输入全是当日收盘数据），记运行时刻会让「同一天重跑两次」产生两个 as_of，
+ * 而结论其实一模一样 —— 溯源字段必须可复现。
+ */
+export function closeAsOf(date: string): string {
+    return `${date}T15:00:00+08:00`;
+}
+
+/** 输入快照身份：同一天 + 同一状态口径才算同一份输入（换 spec_version 就是换输入） */
+export function snapshotId(state: StateFacts): string {
+    return `state_daily:${state.date}@${state.specVersion}`;
+}
+
+/** 结论溯源：状态行 + 命中的基线格子 + 出清行；缺腿写 null，不造假对象 */
+export function buildProvenance(
+    state: StateFacts,
+    purge: PurgeFacts | null,
+    baseline: BaselineItem[],
+): InsightProvenance {
+    return {
+        state: {
+            table: 'state_daily',
+            trade_date: state.date,
+            spec_version: state.specVersion,
+        },
+        claims: baseline.map((b) => ({
+            cell: b.cell,
+            date_min: b.date_min,
+            date_max: b.date_max,
+            n_eff: b.n_eff,
+        })),
+        purge: purge === null
+            ? null
+            : {
+                table: 'margin_purge_daily',
+                trade_date: state.date,
+                phase: purge.phase,
+                episode_id: purge.episodeId,
+                episode_days: purge.episodeDays,
+                event_kind: purge.eventKind,
+            },
     };
 }

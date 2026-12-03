@@ -1,5 +1,26 @@
 # Changelog — aistock-app-api
 
+## [changer] 2026-12-03 — 市场洞见 I0：payload 补溯源四件套（新链适配）
+
+### 新增
+
+- `src/modules/insight/marketInsight.ts`：`MarketInsightPayload` 增加 `data_cutoff` / `as_of` / `snapshot_id` / `provenance`（新链 §5.2「每条结论能指回具体行」）。
+  - `data_cutoff` = 状态行交易日，**不读系统时钟**；`as_of` 由它派生（收盘口径恒 `T15:00:00+08:00`），同一天重跑逐字相同。
+  - `snapshot_id = state_daily:<date>@<spec_version>`：同一天换 spec_version 即换输入。
+  - `provenance` 三块对应三条输入腿：`state`（state_daily 行）/ `claims`（命中的基线格子 + 样本窗口）/ `purge`（margin_purge_daily 行）。缺腿写 `null` 并在 `degraded` 说明，不留空壳对象。
+- `BaselineItem` 增加 `date_min` / `date_max`：把「过去十年出现 42 次」的十年具体化到格子的样本窗口（`buildBaselineItem` 从 `FrdCell` 透传）。
+
+### 兼容性
+
+- 纯增量：既有字段与文案零改动；两个路由都是 `{...row.payload}` 直出，新字段自动透出；前端不读即无感。
+
+### 测试
+
+- `src/modules/insight/__tests__/marketInsight.spec.ts` 新增 6 例：四件套存在性、可复现（同输入两次深等）、claims 与 baseline 窗口一致、purge 缺失为 null + `degraded` 说明、purge 存在时带回合/事件、无基线时 claims 为空数组。
+- `node --import tsx --test src/modules/insight/__tests__/marketInsight.spec.ts` → **17 passed**；`npx tsc --noEmit` 通过。
+
+---
+
 ## [master] 2026-11-29 — 午报 briefing 信封透出 midday_judgment（C13）
 
 ### 新增
