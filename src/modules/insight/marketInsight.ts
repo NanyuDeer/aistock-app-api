@@ -36,6 +36,8 @@ export interface RarityFacts {
 }
 
 export interface PurgeFacts {
+    /** 这行数据的交易日。两融余额 T+1 发布，所以它通常比研判日早一天 */
+    as_of: string;
     phase: 'none' | 'purging' | 'easing';
     drawdown: number | null;
     episodeId: number | null;
@@ -129,6 +131,12 @@ export interface MarketInsightPayload {
     snapshot_id: string;
     /** 结论溯源：状态 / 基线格子 / 出清三块 */
     provenance: InsightProvenance;
+    /**
+     * 出清数据的实际交易日（两融 T+1，通常 = date 的前一交易日）。
+     * 为什么单列：`degraded` 只该表达「缺」，不该把「本来就只能 T-1」当缺失；
+     * 但读的人必须知道「约束」段说的是哪天的杠杆。
+     */
+    purge_as_of: string | null;
 }
 
 const BREADTH_WORDS = ['窄', '中性', '极宽'];
@@ -194,11 +202,13 @@ export function buildBaselineItem(cell: FrdCell): BaselineItem {
 }
 
 /** 约束：出清状态；缺数据就明说 */
-export function buildConstraint(purge: PurgeFacts | null): string {
+export function buildConstraint(purge: PurgeFacts | null, targetDate?: string | null): string {
     if (purge === null) return '无出清数据（margin_purge_daily 尚无该日）';
+    // 两融 T+1：出清行天然早一天。不标出来，读的人会以为「约束」说的是当天杠杆。
+    const lag = targetDate && purge.as_of !== targetDate ? `（两融数据截至 ${purge.as_of}）` : '';
 
     const dd = purge.drawdown === null ? '回撤未知' : `距一年高点 ${pct(purge.drawdown)}`;
-    if (purge.phase === 'none') return `杠杆不在出清区间（${dd}）`;
+    if (purge.phase === 'none') return `杠杆不在出清区间（${dd}）${lag}`;
 
     const episode = purge.episodeId === null
         ? ''
@@ -207,7 +217,7 @@ export function buildConstraint(purge: PurgeFacts | null): string {
     const event = purge.eventKind === 'complete'
         ? '；今日余额上穿 20 日均线，出现出清完成信号（历史样本不足 10，不作结论）'
         : '';
-    return `${head}：${dd}${episode}${event}`;
+    return `${head}：${dd}${episode}${event}${lag}`;
 }
 
 /**
@@ -362,8 +372,8 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
     if (baseline.length === 0) degraded.push('baseline');
 
     const constraint = baseline.length === 0
-        ? `今日没有可引用的历史基线（当日档位不在任何已结论格子里）；${buildConstraint(purge)}`
-        : buildConstraint(purge);
+        ? `今日没有可引用的历史基线（当日档位不在任何已结论格子里）；${buildConstraint(purge, state.date)}`
+        : buildConstraint(purge, state.date);
 
     const breadth = state.buckets.breadth ?? null;
     const regime = classifyRegime(breadth, state.buckets.margin ?? null);
@@ -398,6 +408,7 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
         as_of: closeAsOf(state.date),
         snapshot_id: snapshotId(state),
         provenance: buildProvenance(state, purge, baseline),
+        purge_as_of: purge === null ? null : purge.as_of,
     };
 }
 
@@ -439,7 +450,7 @@ export function buildProvenance(
             ? null
             : {
                 table: 'margin_purge_daily',
-                trade_date: state.date,
+                trade_date: purge.as_of,
                 phase: purge.phase,
                 episode_id: purge.episodeId,
                 episode_days: purge.episodeDays,

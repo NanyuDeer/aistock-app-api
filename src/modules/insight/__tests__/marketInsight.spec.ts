@@ -48,8 +48,8 @@ function cell(over: Partial<FrdCell> = {}): FrdCell {
 
 function purge(over: Partial<PurgeFacts> = {}): PurgeFacts {
     return {
-        phase: 'purging', drawdown: -0.2963, episodeId: 19, episodeDays: 90,
-        eventKind: null, ...over,
+        as_of: '2026-11-30', phase: 'purging', drawdown: -0.2963, episodeId: 19,
+        episodeDays: 90, eventKind: null, ...over,
     };
 }
 
@@ -273,4 +273,45 @@ test('无基线：claims 为空数组，不造假条目', () => {
     });
     assert.deepEqual(insight.provenance.claims, []);
     assert.ok(insight.degraded.includes('baseline'));
+});
+
+// ---------------------------------------------------------------- 出清 T+1（2026-12-04）
+
+test('purge_as_of 透传实际行日期，且 provenance 用它而不是研判日', () => {
+    // 两融 T+1：研判日 12-04，出清行只能到 12-03
+    const insight = buildInsight({
+        state: state({ date: '2026-12-04' }),
+        rarity,
+        purge: purge({ as_of: '2026-12-03' }),
+        baseline: [buildBaselineItem(cell())],
+        regimeDays: 2,
+        prev: null,
+    });
+    assert.equal(insight.purge_as_of, '2026-12-03');
+    assert.equal(insight.provenance.purge?.trade_date, '2026-12-03');
+    // 关键：T-1 不是「缺失」，degraded 不该挂 purge
+    assert.ok(!insight.degraded.includes('purge'));
+});
+
+test('T-1 出清在「约束」段里标出数据日期，避免被读成当日杠杆', () => {
+    const text = buildConstraint(purge({ as_of: '2026-12-03' }), '2026-12-04');
+    assert.ok(text.includes('两融数据截至 2026-12-03'), text);
+});
+
+test('出清日期与研判日一致时不加滞后说明', () => {
+    const text = buildConstraint(purge({ as_of: '2026-12-04' }), '2026-12-04');
+    assert.ok(!text.includes('两融数据截至'), text);
+});
+
+test('出清真缺失：purge_as_of 为 null 且 degraded 报 purge', () => {
+    const insight = buildInsight({
+        state: state({ date: '2026-12-04' }),
+        rarity,
+        purge: null,
+        baseline: [buildBaselineItem(cell())],
+        regimeDays: 1,
+        prev: null,
+    });
+    assert.equal(insight.purge_as_of, null);
+    assert.ok(insight.degraded.includes('purge'));
 });

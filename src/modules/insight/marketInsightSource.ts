@@ -80,6 +80,7 @@ export async function loadPurgeMap(dates: string[]): Promise<Map<string, PurgeFa
     );
     for (const x of r.rows) {
         out.set(x.d, {
+            as_of: String(x.d),
             phase: String(x.phase) as PurgeFacts['phase'],
             drawdown: num(x.drawdown),
             episodeId: num(x.episode_id),
@@ -88,6 +89,43 @@ export async function loadPurgeMap(dates: string[]): Promise<Map<string, PurgeFa
         });
     }
     return out;
+}
+
+/**
+ * 取 ≤ date 的最近一条出清（两融 T+1 的正式读法）。
+ *
+ * 为什么不能精确匹配当日：`margin_daily` 由交易所 T+1 发布，日链跑在当日收盘后，
+ * 所以 `margin_purge_daily` **永远比 state_daily 晚一天**。精确匹配会让研判每天
+ * 都 `degraded=['purge']`，把「两融本来就是 T-1」误报成「数据缺失」——
+ * 2026-12-01~04 连续四天就是这么报的。
+ *
+ * 超过 maxLagDays 仍没有行才算真缺（返回 null，由上层进 degraded）。
+ */
+export async function loadLatestPurgeOnOrBefore(
+    date: string,
+    maxLagDays = 7,
+): Promise<PurgeFacts | null> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
+                episode_id, episode_days, event_kind
+           FROM margin_purge_daily
+          WHERE trade_date <= $1::date
+          ORDER BY trade_date DESC
+          LIMIT 1`,
+        [date],
+    );
+    const x = r.rows[0];
+    if (!x) return null;
+    const lagMs = Date.parse(`${date}T00:00:00Z`) - Date.parse(`${x.d}T00:00:00Z`);
+    if (lagMs > maxLagDays * 86400000) return null;
+    return {
+        as_of: String(x.d),
+        phase: String(x.phase) as PurgeFacts['phase'],
+        drawdown: num(x.drawdown),
+        episodeId: num(x.episode_id),
+        episodeDays: num(x.episode_days),
+        eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+    };
 }
 
 /** ALL 段的候选格子（不筛 status/CI，筛在 marketInsight 侧规则里） */
