@@ -25,7 +25,7 @@ import {
 import {
     loadBucketSeries,
     loadCells,
-    loadPurgeMap,
+    loadLatestPurgeOnOrBefore,
     loadRarityMap,
     loadStates,
     seriesUpTo,
@@ -55,9 +55,10 @@ async function main(): Promise<void> {
     const [state] = await loadStates(date as string, date as string);
     if (!state) throw new Error(`${date} 的 state_daily 不存在，先跑状态构建`);
 
-    const [rarityMap, purgeMap, cells, series] = await Promise.all([
+    const [rarityMap, purge, cells, series] = await Promise.all([
         loadRarityMap([state.date]),
-        loadPurgeMap([state.date]),
+        // 两融 T+1：取 ≤ 当日的最近一条，别用精确匹配（否则每天 degraded=['purge']）
+        loadLatestPurgeOnOrBefore(state.date),
         loadCells(state.specVersion),
         loadBucketSeries(state.date),
     ]);
@@ -67,7 +68,7 @@ async function main(): Promise<void> {
     const insight = buildInsight({
         state,
         rarity: rarityMap.get(state.date) ?? null,
-        purge: purgeMap.get(state.date) ?? null,
+        purge,
         baseline,
         regimeDays: regimeStreak(history),
         prev: prevBucketsAt(history),

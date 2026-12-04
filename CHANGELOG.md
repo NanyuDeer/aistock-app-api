@@ -1,5 +1,26 @@
 # Changelog — aistock-app-api
 
+## [changer] 2026-12-04 — 研判层出清改读 T-1（修每天 degraded=["purge"]）
+
+### 修复
+
+- `modules/insight/marketInsightSource.ts`：新增 `loadLatestPurgeOnOrBefore(date, maxLagDays=7)` —— 取 ≤ 研判日的最近一条出清。
+  根因：`margin_daily` 由交易所 **T+1** 发布，日链跑在当日收盘后，`margin_purge_daily` 永远比 `state_daily` 晚一天；原实现按当日精确匹配，导致 2026-12-01~04 **连续四天** `degraded=["purge"]`，把「两融本来就是 T-1」误报成「数据缺失」。
+- `scripts/build-market-insight.ts`：改用上述读法（回填脚本仍按日期精确取，历史日不受影响）。
+
+### 新增
+
+- `MarketInsightPayload.purge_as_of`：出清数据的实际交易日。`degraded` 只表达「缺」，不再把 T-1 当缺失；但读的人必须知道「约束」段说的是哪天的杠杆。
+- `buildConstraint(purge, targetDate)`：出清行日期 ≠ 研判日时，在约束段末尾补「（两融数据截至 X）」。
+- `provenance.purge.trade_date` 改为实际行日期（此前误用研判日）。
+
+### 测试
+
+- `marketInsight.spec.ts` +4 例：`purge_as_of` 与 provenance 透传实际日期且不进 degraded；T-1 时约束段带日期标注；同日不加标注；真缺失仍 `degraded=["purge"]` 且 `purge_as_of=null`。
+- 洞察三个测试文件合计 **32 passed**；`npx tsc --noEmit` 无错。
+
+---
+
 ## [changer] 2026-12-03 — 市场洞见 I0：payload 补溯源四件套（新链适配）
 
 ### 新增
