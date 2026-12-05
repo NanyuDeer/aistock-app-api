@@ -5,6 +5,7 @@ import { StockTraceSnapshotService } from './StockTraceSnapshotService';
 import { StockTraceResultService, type ExternalResultInput } from './StockTraceResultService';
 import { StockTraceArtifactService } from './StockTraceArtifactService';
 import { StockTraceJobService } from './StockTraceJobService';
+import { alertSelectionSchema, triggerAlertShadow } from './StockTraceAlertSelection';
 import type { FavoriteSecurity, PriceFact } from './types';
 
 const router: Router = Router();
@@ -27,6 +28,16 @@ router.use((req, res, next) => {
         return;
     }
     next();
+});
+
+router.post('/alert-shadow', async (req: Request, res: Response) => {
+    const selection = alertSelectionSchema.safeParse(req.body);
+    if (!selection.success) {
+        res.status(400).json({ code: 400, message: 'Invalid authoritative alert selection' });
+        return;
+    }
+    const result = await triggerAlertShadow(selection.data);
+    res.json({ code: 200, data: result });
 });
 
 router.post('/detect', async (_req: Request, res: Response) => {
