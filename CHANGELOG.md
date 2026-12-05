@@ -1,5 +1,23 @@
 # Changelog — aistock-app-api
 
+## [feat/review-rerun-readonly] 2026-12-05 — review 新旧链回放只读接口（G13）
+
+**开发者**: Aria
+
+### 新增
+
+- `VALID_REPORT_TYPES` 增加 `review_rerun`；TTL=90 天（人工回看对照，不属于当日生产报告）。
+- 公开只读接口 `GET /api/agent/review-rerun?limit=30`：按日期倒序返回 `review_rerun` 行，content 展开 `discovery` / `baseline` / `candidate`（status/primary/confidence/candidates/evidence/revisions/summary）。
+- 公开只读接口 `GET /api/agent/review-rerun/:date`：严格按日期读取，无数据 `data:null`，**不降级到最近一份**（避免日期错配）。
+- 历史 `review` 行零改动：回放只写独立 `review_rerun` 类型，禁止覆盖当日生产 review（12-03 有真实 18:30 full 报告）。
+
+### 测试
+
+- 新增 `src/core/routes/__tests__/reviewRerun.spec.ts`（4 例：白名单/TTL、列表字段、严格日期不回退、非法日期 400）；mock `pool.query`，不触达真实 DB。
+- 验证：`node --import tsx --test src/core/routes/__tests__/reviewRerun.spec.ts` 4 passed；`npx tsc --noEmit` exit 0。
+
+---
+
 ## [changer] 2026-12-04 — 研判层出清改读 T-1（修每天 degraded=["purge"]）
 
 ### 修复

@@ -327,12 +327,16 @@ Python Agent 服务通过以下接口获取 A 股数据（需携带 `X-Internal-
 > 建表脚本：`docs/sql/agent_analysis_reports.sql`
 >
 > **节奏大师（rhythm_master，2026-08-30）**：`VALID_REPORT_TYPES` 已含 `rhythm_master`；节奏大师报告按 `target_date + refresh_slot` 三元组存储（`user_id` 列承载 refresh_slot，slot ∈ morning/midday/after_close），GET 按 type + date + slot 取回对应版本。
+>
+> **review 回放对照（review_rerun，2026-12-05/G13）**：`VALID_REPORT_TYPES` 已含 `review_rerun`；由 agent-py `scripts/write_review_rerun_report.py` 写入，`user_id=NULL`，TTL=90 天。**它独立于 `review` 类型，禁止用回放覆盖当日生产 review 行**（12-03 有真实 18:30 full 报告）。公开读取走 `/api/agent/review-rerun[/:date]`（严格按日期，不降级）。
 
 ### 7.3 Agent 公开接口（前端直接调用，无需 X-Internal-Token）
 
 | 接口 | 方法 | 说明 |
 |------|------|------|
 | `/api/agent/report/:intent/:date` | GET | 查询分析报告（intent: morning/wind_leader/hot_burst/broadcast/stock/alert/review/iterate，date: YYYY-MM-DD） |
+| `/api/agent/review-rerun` | GET | **review 新旧链回放对照列表（G13，只读）**：`report_type='review_rerun'`、`user_id IS NULL`，按 `report_date DESC`，`limit` 默认 30 上限 50；每项含 `date`、`discovery`（before/after/primary）、`baseline`/`candidate`（status/primary/confidence/candidates/evidence/revisions/summary）；无数据 `items: []`。**不覆盖历史 review 行** |
+| `/api/agent/review-rerun/:date` | GET | 严格按日期读取一份 review_rerun 对照；无数据 `data:null`，**不降级到最近一份**（避免日期错配） |
 | `/api/agent/briefing/:slot/:date` | GET | **早/午/晚报统一出口 `briefing.v1`**（2026-11-22，只读投影）：`slot ∈ pre/mid/post`；pre=读 `brief_morning`+`broadcast_morning`，mid=读 `midday` 报告，post=读 `brief_evening`+`broadcast_evening`+`review`（`evening_extras` 投影异象结论/指数/涨跌家数/板块排行）；查无 → `{code:0,data:null}`；纯函数见 `src/core/routes/briefingEnvelope.ts`；须在 createAgentProxy 之前挂载 |
 | `/api/agent/audio/:filename` | GET | 音频文件流服务（防路径遍历，默认目录 `AGENT_AUDIO_DIR` 或 `/home/aistock/aistock-agent-py/data/audio`） |
 | `/api/agent/event/list` | GET | 事件传导报告列表（分页，page/pageSize；每项含 `chain_summary` 字段 + `impactVitality` 存活度标注） |
