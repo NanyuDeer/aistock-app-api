@@ -16,6 +16,23 @@ const num = (v: unknown): number | null => {
 
 const bucket = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
+/**
+ * 按 date 去重（同 date 只留第一条）。
+ *
+ * 同一天出现两行会让该交易日变成两个样本：前瞻收益被重复计入、块代表法多算一块。
+ * 表上 trade_date 本应是主键，这里是读侧兜底——宁可少一个伪样本，不可多。
+ */
+function dedupeByDate<T extends { date: string }>(rows: T[]): T[] {
+    const seen = new Set<string>();
+    const out: T[] = [];
+    for (const r of rows) {
+        if (seen.has(r.date)) continue;
+        seen.add(r.date);
+        out.push(r);
+    }
+    return out;
+}
+
 /** 区间内的状态（升序）；from/to 为 YYYY-MM-DD，闭区间 */
 export async function loadStates(from: string, to: string): Promise<StateFacts[]> {
     const r = await pool.query(
@@ -46,6 +63,55 @@ export async function loadStates(from: string, to: string): Promise<StateFacts[]
         },
         specVersion: String(x.spec_version),
     }));
+}
+
+/**
+ * 全量状态档位（升序，按 date 去重）——PIT 基线重算的输入。
+ *
+ * PIT 要求「cutoff 之前的所有样本」，所以不能只读回填区间：区间外的历史同样是
+ * cutoff 当天能看到的样本。一次性读回内存，逐日 `cellsAt` 只做切片。
+ */
+export async function loadAllStates(): Promise<Array<{ date: string; buckets: Record<string, number | null> }>> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, bucket_breadth, bucket_limit, bucket_momentum,
+                bucket_vol, bucket_margin, bucket_dispersion
+           FROM state_daily
+          ORDER BY trade_date ASC`,
+    );
+    return dedupeByDate(r.rows.map((x) => ({
+        date: String(x.d),
+        buckets: {
+            breadth: bucket(x.bucket_breadth),
+            limit: bucket(x.bucket_limit),
+            momentum: bucket(x.bucket_momentum),
+            vol: bucket(x.bucket_vol),
+            margin: bucket(x.bucket_margin),
+            dispersion: bucket(x.bucket_dispersion),
+        },
+    })));
+}
+
+/**
+ * 沪深300 全量日收益（小数，升序，按 date 去重）——PIT 基线的前瞻收益来源。
+ *
+ * `pct_chg` 是百分数（1.23 表示 +1.23%），这里统一除以 100 转小数。
+ * pct_chg 为 NULL 的行按缺失处理（不进序列），由 `assertIndexCoverage` 兜底报错；
+ * 不能 `Number(null)=0` 当平盘，那会把缺日伪装成 0 涨跌。
+ */
+export async function loadIndexDaily(): Promise<Array<{ date: string; pct: number }>> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, (pct_chg / 100.0)::float8 AS pct
+           FROM index_daily
+          WHERE ts_code = '000300.SH'
+          ORDER BY trade_date ASC`,
+    );
+    const rows: Array<{ date: string; pct: number }> = [];
+    for (const x of r.rows) {
+        const pct = num(x.pct);
+        if (pct === null) continue;
+        rows.push({ date: String(x.d), pct });
+    }
+    return dedupeByDate(rows);
 }
 
 export async function loadRarityMap(dates: string[]): Promise<Map<string, RarityFacts>> {
@@ -126,6 +192,33 @@ export async function loadLatestPurgeOnOrBefore(
         episodeDays: num(x.episode_days),
         eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
     };
+}
+
+/**
+ * 全量出清行（升序）按日期建 Map。
+ *
+ * 批量回填要「≤ 当日最近一条」：逐日调 `loadLatestPurgeOnOrBefore` 是 N 次 SQL，
+ * 一次读全表在内存里回看即可（见脚本的 purgeOnOrBefore）。
+ */
+export async function loadAllPurge(): Promise<Map<string, PurgeFacts>> {
+    const r = await pool.query(
+        `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
+                episode_id, episode_days, event_kind
+           FROM margin_purge_daily
+          ORDER BY trade_date ASC`,
+    );
+    const out = new Map<string, PurgeFacts>();
+    for (const x of r.rows) {
+        out.set(String(x.d), {
+            as_of: String(x.d),
+            phase: String(x.phase) as PurgeFacts['phase'],
+            drawdown: num(x.drawdown),
+            episodeId: num(x.episode_id),
+            episodeDays: num(x.episode_days),
+            eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+        });
+    }
+    return out;
 }
 
 /** ALL 段的候选格子（不筛 status/CI，筛在 marketInsight 侧规则里） */
