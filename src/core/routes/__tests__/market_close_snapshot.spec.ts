@@ -252,10 +252,22 @@ describe('GET /internal/market/close-snapshot（date 回补）', () => {
                 headers: { 'x-internal-token': INTERNAL_TOKEN },
             });
             assert.equal(res.status, 200);
-            const body = res.json as { code: number; data: { trade_date: string } };
+            const body = res.json as {
+                code: number;
+                data: {
+                    trade_date: string;
+                    breadth: {
+                        equal_weight_change_pct: number;
+                        median_change_pct: number;
+                    };
+                };
+            };
             assert.equal(body.code, 200);
             // 快照 trade_date 为 Tushare YYYYMMDD 格式；等于请求日期即证明 date 已透传到构建链路
             assert.equal(body.data.trade_date, '20260807');
+            // S13/F1：等权/中位涨跌幅必须随快照一起冻结（fixture 当日只有一只 +1% 的股票）
+            assert.equal(body.data.breadth.equal_weight_change_pct, 1);
+            assert.equal(body.data.breadth.median_change_pct, 1);
         } finally {
             restore();
         }
