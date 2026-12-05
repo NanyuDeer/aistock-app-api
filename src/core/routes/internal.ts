@@ -61,13 +61,14 @@ export const VALID_REPORT_TYPES = [
     'broadcast', 'event_conduction', 'market_snapshot', 'trend_score', 'global_importance',
     'brief_morning', 'brief_evening', 'broadcast_morning', 'broadcast_evening',
     'chat_analysis', 'event_scrape', 'midday', 'rhythm_master',
-    'sector_trace',
+    'sector_trace', 'review_rerun',
 ]
 
 /** 报告保留期（design-debate A4/U1 裁决）：rhythm_master 需支撑 60 交易日日历热力图
- *  聚合窗口，TTL 延长至 90 天；其余 report_type 维持建表默认 7 天，避免 03:00 清理过早删除。 */
+ *  聚合窗口，TTL 延长至 90 天；review_rerun 是人工回看的「旧链 vs 新链」对照，
+ *  不属于当日生产报告，保留 90 天；其余 report_type 维持建表默认 7 天。 */
 export function getReportTtlDays(report_type: string): number {
-    return report_type === 'rhythm_master' ? 90 : 7
+    return report_type === 'rhythm_master' || report_type === 'review_rerun' ? 90 : 7
 }
 
 interface ChainSummaryItem {
@@ -2754,6 +2755,62 @@ publicRouter.get('/report/chat/:reportId', async (req: Request, res: Response) =
         res.json({ code: 0, data })
     } catch (err: unknown) {
         console.error('[Public] agent/report/chat GET error:', errMsg(err))
+        res.status(500).json({ code: -1, message: 'Internal server error' })
+    }
+})
+
+/**
+ * GET /api/agent/review-rerun?limit=30
+ * 只读：review「旧链 vs 新链」历史回放对照列表（report_type='review_rerun'）。
+ *
+ * 与 /report/:intent/:date 的区别：review_rerun 是人工回看用的对照产物，
+ * 必须严格按日期返回，**不做最近一份降级**（否则会把手上的日期错配成别的日期）。
+ */
+publicRouter.get('/review-rerun', async (req: Request, res: Response) => {
+    const rawLimit = Number.parseInt(String(req.query.limit ?? '30'), 10)
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 50) : 30
+    try {
+        const result = await pool.query(
+            `SELECT report_date::text AS report_date, content,
+                    created_at AT TIME ZONE 'UTC' AS created_at
+             FROM agent_analysis_reports
+             WHERE report_type = 'review_rerun' AND user_id IS NULL
+             ORDER BY report_date DESC, created_at DESC
+             LIMIT $1`,
+            [limit]
+        )
+        const items = result.rows.map((row) => {
+            const content = (row.content && typeof row.content === 'object')
+                ? row.content as Record<string, unknown>
+                : {}
+            return {
+                date: String(row.report_date || '').slice(0, 10),
+                ...content,
+                created_at: row.created_at,
+            }
+        })
+        res.json({ code: 0, data: { items } })
+    } catch (err: unknown) {
+        console.error('[Public] agent/review-rerun list GET error:', errMsg(err))
+        res.status(500).json({ code: -1, message: 'Internal server error' })
+    }
+})
+
+/**
+ * GET /api/agent/review-rerun/:date
+ * 严格按日期读取一份 review 回放对照；无数据返回 data:null（不降级到最近一份）。
+ */
+publicRouter.get('/review-rerun/:date', async (req: Request, res: Response) => {
+    const date = param(req, 'date')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ code: -1, message: `Invalid date format: ${date}` })
+        return
+    }
+    try {
+        const result = await getAnalysisReport('review_rerun', date)
+        res.json({ code: 0, data: result })
+    } catch (err: unknown) {
+        console.error('[Public] agent/review-rerun GET error:', errMsg(err))
         res.status(500).json({ code: -1, message: 'Internal server error' })
     }
 })
