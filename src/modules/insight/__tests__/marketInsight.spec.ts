@@ -7,6 +7,7 @@ import {
     buildConstraint,
     buildInsight,
     buildInvalidation,
+    buildInvalidationDetail,
     buildPhenomenon,
     buildPosition,
     buildShift,
@@ -49,7 +50,7 @@ function cell(over: Partial<FrdCell> = {}): FrdCell {
 function purge(over: Partial<PurgeFacts> = {}): PurgeFacts {
     return {
         as_of: '2026-11-30', phase: 'purging', drawdown: -0.2963, episodeId: 19,
-        episodeDays: 90, eventKind: null, ...over,
+        episodeDays: 90, eventKind: null, balanceDeltaPct: 0.004, ...over,
     };
 }
 
@@ -72,33 +73,132 @@ test('约束按出清阶段生成，完成信号只在事件日出现', () => {
     assert.equal(buildConstraint(null), '无出清数据（margin_purge_daily 尚无该日）');
     assert.ok(buildConstraint(purge({ phase: 'none' })).includes('不在出清区间'));
     const purging = buildConstraint(purge());
-    assert.ok(purging.includes('两融仍在出清'));
+    assert.ok(purging.includes('仍在出清'));
     assert.ok(purging.includes('第 19 个回合第 90 个交易日'));
     assert.ok(!purging.includes('完成信号'));
     assert.ok(buildConstraint(purge({ eventKind: 'complete' })).includes('出清完成信号'));
     assert.ok(buildConstraint(purge({ phase: 'easing' })).includes('出清回补中'));
 });
 
-test('失效条件：阈值由当日数值推，且有下限', () => {
-    const lines = buildInvalidation(state());
-    assert.deepEqual(lines, [
+test('约束段分开余额位置与资金动向，不用解释性动词', () => {
+    const text = buildConstraint(purge({ balanceDeltaPct: 0.004 }));
+    assert.ok(text.includes('余额位置'), text);
+    assert.ok(text.includes('资金动向：余额较前一日 +0.40%'), text);
+    for (const word of ['加仓', '撤资', '流入', '流出']) {
+        assert.ok(!text.includes(word), `「${word}」不应出现在约束段：${text}`);
+    }
+});
+
+test('余额变动缺失时只写余额位置，不写资金动向也不写未知', () => {
+    const text = buildConstraint(purge({ balanceDeltaPct: null }));
+    assert.ok(text.includes('余额位置'), text);
+    assert.ok(!text.includes('资金动向'), text);
+    assert.ok(!text.includes('未知'), text);
+});
+
+test('失效条件：未触发写绝对式，阈值由当日数值推且有下限', () => {
+    const inv = buildInvalidationDetail(state(), purge(), [buildBaselineItem(cell())]);
+    assert.deepEqual(inv.invalidation, [
         '涨停家数回落到 101 家以下',     // round(504 × 0.2)
         '上涨占比跌破 66.5%',            // 96.52% − 30pp
         '出清回合结束（余额回到 -8% 以内）',
     ]);
-    // 极小的涨停数不该给出「回落到 0 家以下」
-    const calm = buildInvalidation(state({ limitUp: 10, upRatio: 0.42 }));
-    assert.ok(calm[0].includes('100 家以下'));
-    assert.ok(calm[1].includes('35.0%'));  // 42% − 30pp = 12% → 取下限 35%
+    assert.deepEqual(inv.windows, ['5 个交易日', '5 个交易日', '20 个交易日']);
+    assert.deepEqual(inv.degraded, []);
+});
+
+test('绝对式当天已成立时改相对式，且必须带今日基准值', () => {
+    const inv = buildInvalidationDetail(
+        state({ limitUp: 10, upRatio: 0.42 }),
+        purge(),
+        [buildBaselineItem(cell())],
+    );
+    assert.deepEqual(inv.invalidation, [
+        // 10 家 < 100 下限：写「回落到 100 家以下」等于当天就成立
+        '涨停家数较今日 10 家再减少 20%',
+        // 42% − 30pp = 12% → 取下限 35%；42% 仍在 35% 上方，绝对式未触发
+        '上涨占比跌破 35.0%',
+        '出清回合结束（余额回到 -8% 以内）',
+    ]);
+    assert.equal(inv.windows.length, inv.invalidation.length);
+});
+
+test('12-04 型极端日不再写出当天已成立的失效条件', () => {
+    const s = state({ date: '2026-12-04', upRatio: 0.0825, limitUp: 44, limitDown: 104 });
+    const { invalidation, windows, degraded } = buildInvalidationDetail(s, purge(), []);
+    // 44 家 < 100、8.25% < 35%：两条绝对式当天都已成立，必须消失
+    assert.ok(!invalidation.some((x) => x.includes('涨停家数回落到 100 家以下')));
+    assert.ok(!invalidation.some((x) => x.includes('上涨占比跌破 35')));
+    assert.equal(windows.length, invalidation.length);
+    assert.ok(!degraded.includes('no_valid_invalidator') || invalidation.length === 0);
+});
+
+test('极端日有看多基线时给带基准的相对式；跌破 0 的条件不可构造则丢弃', () => {
+    const s = state({ date: '2026-12-04', upRatio: 0.0825, limitUp: 44, limitDown: 104 });
+    const { invalidation } = buildInvalidationDetail(s, purge(), [buildBaselineItem(cell())]);
+    assert.ok(invalidation.includes('涨停家数较今日 44 家再减少 20%'));
+    // 8.25% 再降 10 个百分点 = −1.75%，永远不成立 —— 写它比留空更糟
+    assert.ok(!invalidation.some((x) => x.includes('再降 10 个百分点')));
+});
+
+test('兼容入口 buildInvalidation 只返回条件文本（无出清上下文）', () => {
+    // 旧入口拿不到 purge / baseline：只保留两条未触发的绝对式，不编造出清条件
+    assert.deepEqual(buildInvalidation(state()), [
+        '涨停家数回落到 101 家以下',
+        '上涨占比跌破 66.5%',
+    ]);
+});
+
+test('全废 → 空数组 + 标记', () => {
+    const s = state({ upRatio: 0.30, limitUp: 5, limitDown: 120 });
+    const { invalidation, windows, degraded } = buildInvalidationDetail(
+        s,
+        purge({ phase: 'none', drawdown: -0.05 }),
+        [],
+    );
+    assert.deepEqual(invalidation, []);
+    assert.deepEqual(windows, []);
+    assert.ok(degraded.includes('no_valid_invalidator'));
+});
+
+test('buildInsight 的失效条件与观察窗口一一对应，全废时进 degraded', () => {
+    const full = buildInsight({
+        state: state(), rarity, purge: purge(), baseline: [buildBaselineItem(cell())],
+        regimeDays: 6, prev: null,
+    });
+    assert.deepEqual(full.invalidation_windows, ['5 个交易日', '5 个交易日', '20 个交易日']);
+    assert.equal(full.invalidation_windows.length, full.invalidation.length);
+    assert.ok(!full.degraded.includes('no_valid_invalidator'));
+
+    const dead = buildInsight({
+        state: state({ upRatio: 0.30, limitUp: 5, limitDown: 120 }),
+        rarity, purge: purge({ phase: 'none', drawdown: -0.05 }), baseline: [],
+        regimeDays: 1, prev: null,
+    });
+    assert.deepEqual(dead.invalidation, []);
+    assert.deepEqual(dead.invalidation_windows, []);
+    assert.ok(dead.degraded.includes('no_valid_invalidator'));
 });
 
 test('基线一条一段话，不做综合分', () => {
     const item = buildBaselineItem(cell());
     assert.equal(item.cell, 'limit0/ew_all/h20');
-    assert.equal(item.text, '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%');
+    assert.equal(
+        item.text,
+        '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%'
+        + '（匹配条件：涨跌停=低位；标的：全市场等权；窗口：20 日；样本 109 个独立块，2016-01-04~2026-10-31）',
+    );
     assert.equal(item.n_eff, 109);
     // 区间图要数字，不能只给文案
     assert.deepEqual([item.p25, item.p50, item.p75, item.prob_up], [-0.0258, 0.0141, 0.0578, 0.6004]);
+});
+
+test('基线公开匹配条件、标的、窗口与样本范围', () => {
+    const { text } = buildBaselineItem(cell());
+    assert.ok(text.includes('匹配条件：涨跌停=低位'), text);
+    assert.ok(text.includes('标的：全市场等权'), text);
+    assert.ok(text.includes('窗口：20 日'), text);
+    assert.ok(text.includes('样本 109 个独立块，2016-01-04~2026-10-31'), text);
 });
 
 test('缺输入不阻断，但必须进 degraded 并在约束里说明', () => {

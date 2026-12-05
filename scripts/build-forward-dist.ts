@@ -31,6 +31,12 @@
  */
 
 import pool from '../src/core/db';
+import {
+    NEFF_MIN,
+    NEFF_MIN_SEGMENT,
+    blockRepresentatives,
+    quantile,
+} from '../src/modules/insight/forwardStats';
 
 // ---------------------------------------------------------------------------
 // 参数（变更必须升 SPEC_VERSION）
@@ -40,8 +46,6 @@ const SPEC_VERSION = 'v1';
 const HORIZONS = [5, 10, 20] as const;
 const BOOTSTRAP_ROUNDS = 1000;
 const BOOTSTRAP_SEED = 20261125;
-const MIN_N_EFF_POOLED = 30;
-const MIN_N_EFF_SEGMENT = 10;
 const MIN_OBS_FOR_CI = 20;
 
 const DIMS = ['breadth', 'limit', 'momentum', 'vol', 'margin', 'dispersion'] as const;
@@ -101,18 +105,6 @@ function seedFor(dim: Dim, bucket: number, h: number, segment: string, caliber: 
         hsh = Math.imul(hsh ^ key.charCodeAt(i), 2246822519) >>> 0;
     }
     return hsh >>> 0;
-}
-
-/** 线性插值分位（与 PG 的 percentile_cont 同口径） */
-function quantile(sorted: Float64Array | number[], p: number): number {
-    const n = sorted.length;
-    if (n === 0) return NaN;
-    if (n === 1) return sorted[0];
-    const pos = (n - 1) * p;
-    const lo = Math.floor(pos);
-    const hi = Math.ceil(pos);
-    if (lo === hi) return sorted[lo];
-    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
 }
 
 function signOf(x: number): number {
@@ -219,40 +211,6 @@ interface Cell {
     probUpLow: number | null; probUpHigh: number | null;
     status: Status; dateMin: string; dateMax: string;
     _median: number | null;
-}
-
-/**
- * 块代表法：把有效区间切成不重叠块（块长 = h），块内取众数档位。
- * 并列时取**靠近块末日**者（状态是"块末已成立的事实"，且规则固定可复现）。
- */
-function blockRepresentatives(codes: Int8Array, lo: number, hi: number, h: number, target: number): number {
-    let hit = 0;
-    const span = hi - lo + 1;
-    const blocks = Math.floor(span / h);
-    const cnt = [0, 0, 0, 0]; // index0 不用，1..3 对应档 0..2
-    const last = [-1, -1, -1, -1];
-    for (let b = 0; b < blocks; b += 1) {
-        const start = lo + b * h;
-        const end = start + h - 1;
-        cnt[1] = 0; cnt[2] = 0; cnt[3] = 0;
-        last[1] = -1; last[2] = -1; last[3] = -1;
-        for (let t = start; t <= end; t += 1) {
-            const c = codes[t];
-            if (c < 0) continue;
-            cnt[c + 1] += 1;
-            last[c + 1] = t;
-        }
-        let best = -1;
-        let bestC = 0;
-        let bestLast = -1;
-        for (let k = 1; k <= 3; k += 1) {
-            if (cnt[k] > bestC || (cnt[k] === bestC && cnt[k] > 0 && last[k] > bestLast)) {
-                best = k - 1; bestC = cnt[k]; bestLast = last[k];
-            }
-        }
-        if (best === target) hit += 1;
-    }
-    return hit;
 }
 
 function countEpisodes(codes: Int8Array, lo: number, hi: number, bucket: number): number {
@@ -395,9 +353,9 @@ function computeCell(
  * 判 void 会随机废掉状态，判 ok 会抹掉反向迹象，segment_limited 是唯一诚实的出口。
  */
 function judgeStatus(pooled: Cell, segs: Cell[]): Status {
-    if (pooled.nEff < MIN_N_EFF_POOLED || pooled._median === null) return 'insufficient';
+    if (pooled.nEff < NEFF_MIN || pooled._median === null) return 'insufficient';
     const mAll = pooled._median;
-    const decidable = segs.filter((c) => c.nEff >= MIN_N_EFF_SEGMENT && c._median !== null);
+    const decidable = segs.filter((c) => c.nEff >= NEFF_MIN_SEGMENT && c._median !== null);
     let sigReverse = false;
     let weakReverse = false;
     for (const c of decidable) {
@@ -546,7 +504,7 @@ async function main(): Promise<void> {
                         computeCell(s, dim, bucket, h, caliber, r.key, r.lo, r.hi, fwd, rounds),
                     );
                     for (const c of segCells) {
-                        c.status = c.nEff < MIN_N_EFF_SEGMENT || c.nObs === 0 ? 'undecidable' : 'ok';
+                        c.status = c.nEff < NEFF_MIN_SEGMENT || c.nObs === 0 ? 'undecidable' : 'ok';
                     }
                     pooled.status = judgeStatus(pooled, segCells);
                     all.push(pooled, ...segCells);

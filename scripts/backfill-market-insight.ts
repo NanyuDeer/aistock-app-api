@@ -4,6 +4,10 @@
  * 用途：功能上线当天，前端按日期翻历史时得**有东西可看**；
  * 也用于改了口径后重算一段区间（幂等 upsert，重跑安全）。
  *
+ * S12/M2：基线不再读 `forward_return_dist`（那是"今天"的分布）；
+ * 改为逐日 `cellsAt` 现场重算 PIT 格子 —— 12-01 的结论只能看到 12-01 及以前
+ * 已实现的样本，否则就是用未来行情解释过去。
+ *
  * 用法：
  *   node --import tsx scripts/backfill-market-insight.ts                 # 最近 20 个交易日
  *   node --import tsx scripts/backfill-market-insight.ts --last 60
@@ -12,23 +16,28 @@
  */
 
 import pool from '../src/core/db';
-import { selectCells, type FrdCell } from '../src/modules/insight/claimEmission';
+import { assertBackfillWindow, assertIndexCoverage } from '../src/modules/insight/backfillGuard';
 import {
     buildBaselineItem,
     buildInsight,
     prevBucketsAt,
     regimeStreak,
+    type PurgeFacts,
 } from '../src/modules/insight/marketInsight';
 import {
+    loadAllPurge,
+    loadAllStates,
     loadBucketSeries,
-    loadCells,
-    loadPurgeMap,
+    loadIndexDaily,
     loadRarityMap,
     loadStates,
     seriesUpTo,
 } from '../src/modules/insight/marketInsightSource';
+import { cellsAt, selectBaselineCells, type PitInputs } from '../src/modules/insight/pitBaseline';
 
 const HORIZON_DAYS = 20;
+/** 回填窗口上限：超过就不是"补几天"，而是"重算历史"，应走独立工单 */
+const MAX_BACKFILL_DAYS = 60;
 
 function arg(n: string): string | null {
     const i = process.argv.indexOf(`--${n}`);
@@ -59,41 +68,70 @@ async function resolveDates(last: number, start: string | null, end: string | nu
     return r.rows.map((x) => x.d).reverse();
 }
 
+/**
+ * 取 ≤ date 的最近一条出清，口径与 loadLatestPurgeOnOrBefore 一致：
+ * 两融 T+1，出清行天然早一天；超过 maxLagDays 个自然日仍无行按缺失处理。
+ * 批量回填已把全表读进 Map，这里是内存回看，不逐日发 SQL（避免 N+1）。
+ */
+function purgeOnOrBefore(
+    byDate: Map<string, PurgeFacts>,
+    date: string,
+    maxLagDays = 7,
+): PurgeFacts | null {
+    const base = Date.parse(`${date}T00:00:00Z`);
+    for (let lag = 0; lag <= maxLagDays; lag += 1) {
+        const key = new Date(base - lag * 86400000).toISOString().slice(0, 10);
+        const hit = byDate.get(key);
+        if (hit) return hit;
+    }
+    return null;
+}
+
 async function main(): Promise<void> {
     const dry = hasFlag('dry');
     const last = Number(arg('last') ?? '20');
     if (!Number.isInteger(last) || last <= 0) throw new Error('--last 必须是正整数');
 
     const dates = await resolveDates(last, arg('start'), arg('end'));
+    // 超窗一次要跑几小时且会改写一大段历史，必须在读库/写库之前拒绝
+    assertBackfillWindow(dates, MAX_BACKFILL_DAYS);
+
     if (dates.length === 0) {
         console.log('[回填] 区间内没有 state_daily，先跑状态构建');
         await pool.end();
         return;
     }
 
-    const [states, rarityMap, purgeMap, series] = await Promise.all([
+    // PIT 需要全序列（cutoff 之前的历史都是样本），区间状态另取一份带完整字段的行
+    const [states, rarityMap, purgeByDate, series, allStates, indexPct] = await Promise.all([
         loadStates(dates[0], dates[dates.length - 1]),
         loadRarityMap(dates),
-        loadPurgeMap(dates),
+        loadAllPurge(),
         loadBucketSeries(dates[dates.length - 1]),
+        loadAllStates(),
+        loadIndexDaily(),
     ]);
 
-    // spec 可能跨版本（例如 v1 重算前后），按版本各取一次格子
-    const specs = [...new Set(states.map((s) => s.specVersion))];
-    const cellsBySpec = new Map<string, FrdCell[]>();
-    for (const spec of specs) cellsBySpec.set(spec, await loadCells(spec));
+    // 缺指数日直接失败：cellsAt 对取不到的日期会按 pct=0 处理，那会把缺日当平盘样本
+    assertIndexCoverage(allStates, indexPct);
+    const pit: PitInputs = { states: allStates, indexPct };
 
-    console.log(`[回填] ${dates[0]} ~ ${dates[dates.length - 1]}  共 ${dates.length} 个交易日  spec=${specs.join(',')}${dry ? '  （--dry 不写库）' : ''}`);
+    console.log(
+        `[回填] ${dates[0]} ~ ${dates[dates.length - 1]}  共 ${dates.length} 个交易日` +
+        `${dry ? '  （--dry 不写库）' : ''}`,
+    );
 
     const rows: Array<{ date: string; payload: unknown; spec: string }> = [];
     for (const state of states) {
-        const cells = cellsBySpec.get(state.specVersion) ?? [];
+        // PIT：只用 ≤ state.date 且 h 日窗口完整的样本重算当日基线
+        const cells = cellsAt(pit, state.date, HORIZON_DAYS);
         const history = seriesUpTo(series, state.date);
-        const baseline = selectCells(cells, state.buckets, HORIZON_DAYS).map(buildBaselineItem);
+        // 研判层专用选择器：PIT 格子 CI 恒 null，不能套 claim 发射的 CI 门槛
+        const baseline = selectBaselineCells(cells, state.buckets, HORIZON_DAYS).map(buildBaselineItem);
         const insight = buildInsight({
             state,
             rarity: rarityMap.get(state.date) ?? null,
-            purge: purgeMap.get(state.date) ?? null,
+            purge: purgeOnOrBefore(purgeByDate, state.date),
             baseline,
             regimeDays: regimeStreak(history),
             prev: prevBucketsAt(history),
