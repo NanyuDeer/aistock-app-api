@@ -99,6 +99,8 @@ export interface MarketInsightPayload {
     baseline: BaselineItem[];
     constraint: string;
     invalidation: string[];
+    /** 与 invalidation 一一对应的观察窗口（交易日），供事后判命中 */
+    invalidation_windows: string[];
     /** 局面：广度 × 杠杆，见 §10.1 */
     regime: { id: RegimeId; label: string; meaning: string; days: number };
     /** 与 5 个交易日前比的转强/转弱/结构变化；无法比较时为 null */
@@ -220,18 +222,76 @@ export function buildConstraint(purge: PurgeFacts | null, targetDate?: string | 
     return `${head}：${dd}${episode}${event}${lag}`;
 }
 
+export interface InvalidationDetail {
+    invalidation: string[];
+    /** 与 invalidation 一一对应的观察窗口，事后判命中用 */
+    windows: string[];
+    degraded: string[];
+}
+
 /**
- * 失效条件：三条固定规则，阈值由当日数值推。
- * 写死三条、不动态生成——它的作用是「事后能判对错」，不是「显得周全」。
+ * 失效条件：只生成「当前尚未触发」的条件。
+ *
+ * 老实现用固定下限，12-04（涨停 44 家、上涨占比 8.25%）会写出「涨停回落到 100 家以下」
+ * 「上涨占比跌破 35%」——出结论当天就已经成立，等于给了一句永真的话。
+ * 现在逐条判触发：未触发写绝对式；已触发改相对式并带上今日基准值。
+ *
+ * 相对式是对「看多基线」的细粒度证伪：当日没有任何看多 claim 时它没有保护对象，
+ * 直接丢弃（`buildInvalidation` 兼容入口拿不到 baseline，因此只出绝对式）。
+ * 同理，相对目标若跌破 0（8.25% 再降 10 个百分点 = −1.75%）就永远不可能成立，
+ * 写它比留空更糟，也丢弃。全部候选被丢弃时留空并标记 `no_valid_invalidator`。
  */
-export function buildInvalidation(state: StateFacts): string[] {
+export function buildInvalidationDetail(
+    state: StateFacts,
+    purge: PurgeFacts | null,
+    baseline: BaselineItem[],
+): InvalidationDetail {
+    const invalidation: string[] = [];
+    const windows: string[] = [];
+    const degraded: string[] = [];
+
+    const protectsBullish = baseline.some((b) => b.p50 > 0);
+
+    // 1 涨停回落
     const limitFloor = Math.max(LIMIT_FLOOR, Math.round(state.limitUp * 0.2));
+    if (state.limitUp > limitFloor) {
+        invalidation.push(`涨停家数回落到 ${limitFloor} 家以下`);
+        windows.push('5 个交易日');
+    } else if (protectsBullish) {
+        // 整数舍入后没有下降空间（1 家 → 1 家）时条件永不成立，不写
+        const target = Math.round(state.limitUp * 0.8);
+        if (target < state.limitUp) {
+            invalidation.push(`涨停家数较今日 ${state.limitUp} 家再减少 20%`);
+            windows.push('5 个交易日');
+        }
+    }
+
+    // 2 广度回落
     const breadthFloor = Math.max(BREADTH_FLOOR, state.upRatio - 0.3);
-    return [
-        `涨停家数回落到 ${limitFloor} 家以下`,
-        `上涨占比跌破 ${ratio(breadthFloor, 1)}`,
-        '出清回合结束（余额回到 -8% 以内）',
-    ];
+    if (state.upRatio > breadthFloor) {
+        invalidation.push(`上涨占比跌破 ${ratio(breadthFloor, 1)}`);
+        windows.push('5 个交易日');
+    } else if (protectsBullish) {
+        const target = state.upRatio - 0.1;
+        if (target > 0) {
+            invalidation.push(`上涨占比较今日 ${ratio(state.upRatio, 1)} 再降 10 个百分点`);
+            windows.push('5 个交易日');
+        }
+    }
+
+    // 3 出清回合结束：只在真的在出清时才有意义
+    if (purge !== null && purge.phase !== 'none') {
+        invalidation.push('出清回合结束（余额回到 -8% 以内）');
+        windows.push('20 个交易日');
+    }
+
+    if (invalidation.length === 0) degraded.push('no_valid_invalidator');
+    return { invalidation, windows, degraded };
+}
+
+/** 兼容入口：只取条件文本（旧调用方与测试不变） */
+export function buildInvalidation(state: StateFacts): string[] {
+    return buildInvalidationDetail(state, null, []).invalidation;
 }
 
 export type RegimeId =
@@ -377,6 +437,7 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
 
     const breadth = state.buckets.breadth ?? null;
     const regime = classifyRegime(breadth, state.buckets.margin ?? null);
+    const invalidation = buildInvalidationDetail(state, purge, baseline);
 
     return {
         date: state.date,
@@ -401,8 +462,9 @@ export function buildInsight(args: BuildInsightArgs): MarketInsightPayload {
         },
         baseline,
         constraint,
-        invalidation: buildInvalidation(state),
-        degraded,
+        invalidation: invalidation.invalidation,
+        invalidation_windows: invalidation.windows,
+        degraded: [...degraded, ...invalidation.degraded],
         spec_version: state.specVersion,
         data_cutoff: state.date,
         as_of: closeAsOf(state.date),
