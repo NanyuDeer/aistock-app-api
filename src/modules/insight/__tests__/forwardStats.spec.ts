@@ -2,6 +2,7 @@
  * forwardStats 金标一致性测试
  *
  * 断言依据是 `scripts/build-forward-dist.ts` 搬迁前的实现（本文件里的 ref* 为逐字副本）。
+ * 金标来源：`eeed29d^:scripts/build-forward-dist.ts`（即 refactor 提交的父版本）。
  * 这些口径一旦漂移，已入库的 forward_return_dist 与回填重算的格子就不可比，
  * 所以既断言手算的固定样例，也用随机扫描比对「新模块 == 原脚本」。
  */
@@ -166,6 +167,12 @@ test('blockRepresentatives 与脚本原实现逐例一致', () => {
             );
         }
     }
+});
+
+test('blockRepresentatives 拒绝非正块长（h<=0 会死循环或静默返回 0）', () => {
+    // 回填会直接复用这个函数，非法块长必须早失败而不是算出假 n_eff
+    assert.throws(() => blockRepresentatives(new Int8Array([0, 0]), 0, 2, 0, 0), /h 必须/);
+    assert.throws(() => blockRepresentatives(new Int8Array([0, 0]), 0, 1, -1, 0), /h 必须/);
 });
 
 test('n_eff 门槛常量与脚本一致', () => {

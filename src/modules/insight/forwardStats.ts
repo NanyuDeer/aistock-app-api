@@ -40,8 +40,14 @@ export function quantile(sorted: Float64Array | number[], q: number): number {
  * 并列时取**靠近块末日**者（状态是"块末已成立的事实"，且规则固定可复现）。
  * 块内无有效档（codes < 0，预热期）的块不归属任何档；尾部落单不足一块的交易日丢弃。
  * 各档命中数之和 = 有档的块数，因此可横向比较。
+ *
+ * `lo` / `hi` 是 `codes` 的下标，**两端含**；分块从 `lo` 起切 —— `lo` 一变，分块对齐即变，
+ * 所以不同区间（如合并样本与分段）的 n_eff 只在同一 `lo` 语义下才可比。
+ *
+ * @param h 块长，必须 > 0（h=0 会使块数为 Infinity 而死循环，h<0 会静默返回 0）
  */
 export function blockRepresentatives(codes: Int8Array, lo: number, hi: number, h: number, target: number): number {
+    if (!(h > 0)) throw new Error('blockRepresentatives: h 必须为正整数，收到 ' + h);
     let hit = 0;
     const span = hi - lo + 1;
     const blocks = Math.floor(span / h);
