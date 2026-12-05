@@ -116,3 +116,31 @@ export function cellsAt(inputs: PitInputs, cutoff: string, horizon = 20): FrdCel
 
     return cells;
 }
+
+/**
+ * 研判层基线选择器：只要「档位命中 + 分布可展示」，不要求 CI。
+ *
+ * 为什么不能复用 selectCells：那个是 claim 发射的闸门，额外要求中位数 CI 排除 0
+ * （`hasDirectionalMedian`）—— 它回答"能不能对外记一条 claim"，不是"这张卡能不能写出
+ * 当日同类位置的历史分布"。PIT 格子按设计不跑 bootstrap、CI 为 null，套用 claim 门槛
+ * 会让回填基线恒空。两个消费者，两套门槛。
+ *
+ * 排序与 selectCells 同序（dim、caliber），保证输出稳定可比。
+ */
+export function selectBaselineCells(
+    cells: FrdCell[],
+    bucketByDim: Record<string, number | null>,
+    horizon = 20,
+): FrdCell[] {
+    return cells
+        .filter((c) => c.horizon === horizon
+            && c.status === 'ok'
+            && bucketByDim[c.dim] !== null
+            && bucketByDim[c.dim] !== undefined
+            && bucketByDim[c.dim] === c.bucket
+            && Number.isFinite(c.p25)
+            && Number.isFinite(c.p50)
+            && Number.isFinite(c.p75)
+            && Number.isFinite(c.probUp))
+        .sort((a, b) => a.dim.localeCompare(b.dim) || a.caliber.localeCompare(b.caliber));
+}

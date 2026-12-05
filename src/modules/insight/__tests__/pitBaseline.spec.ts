@@ -11,9 +11,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { FrdCell } from '../claimEmission';
+import { selectCells, type FrdCell } from '../claimEmission';
 import { NEFF_MIN } from '../forwardStats';
-import { cellsAt, type PitInputs } from '../pitBaseline';
+import { cellsAt, selectBaselineCells, type PitInputs } from '../pitBaseline';
 
 const DAY_MS = 86400000;
 const START_UTC = Date.UTC(2026, 9, 1); // 2026-10-01
@@ -40,6 +40,26 @@ function buildInputs(): { inputs: PitInputs; dates: string[] } {
     }));
     const indexPct = dates.map((date) => ({ date, pct: 0.005 }));
     return { inputs: { states, indexPct }, dates };
+}
+
+/**
+ * 长窗 fixture：640 个连续自然日、h=20 → 620 个样本、31 个不重叠块，
+ * nEff=31 ≥ NEFF_MIN，cellsAt 会产出 status='ok' 的格子。
+ * 六维档位固定（每维只落一档），便于断言选择器的命中与排除。
+ */
+function buildLongInputs(): { inputs: PitInputs; cutoff: string } {
+    const dates = Array.from({ length: 640 }, (_, i) =>
+        new Date(Date.UTC(2020, 0, 1) + i * DAY_MS).toISOString().slice(0, 10));
+    return {
+        inputs: {
+            states: dates.map((date) => ({
+                date,
+                buckets: { breadth: 0, limit: 1, momentum: 2, vol: 0, margin: 1, dispersion: 2 },
+            })),
+            indexPct: dates.map((date) => ({ date, pct: 0.001 })),
+        },
+        cutoff: dates[dates.length - 1],
+    };
 }
 
 test('无前视：dateMax 不晚于 cutoff 前第 horizon 个样本日', () => {
@@ -208,4 +228,46 @@ test('某维某日为 null：该日退出该维格子的日期范围与 probUp �
     assert.equal(tail.dateMin, dates[0]);
     assert.equal(tail.dateMax, dates[8], '置空日不进 dateMax');
     assert.equal(tail.probUp, 8 / 9);
+});
+
+test('selectBaselineCells：PIT 格子 CI 全 null 仍能选出基线（缺陷回归锁）', () => {
+    const { inputs, cutoff } = buildLongInputs();
+    const cells = cellsAt(inputs, cutoff, 20);
+    assert.ok(cells.length > 0);
+    assert.ok(cells.every((c) => c.ciLow === null && c.ciHigh === null));
+    assert.ok(cells.every((c) => c.status === 'ok'));
+
+    const buckets = { breadth: 0, limit: 1, momentum: 2, vol: 0, margin: 1, dispersion: 2 };
+    const picked = selectBaselineCells(cells, buckets, 20);
+
+    // 两套门槛的差异锁在这里：同一批 PIT 格子，claim 闸门（selectCells）要求 CI 排除 0，
+    // 必须全拒；研判层选择器不要求 CI，返回全部 6 条。以后不许把两者"统一"掉。
+    assert.equal(selectCells(cells, buckets, 20).length, 0);
+    assert.equal(picked.length, 6);
+    assert.deepEqual(
+        picked.map((c) => `${c.dim}${c.bucket}`),
+        ['breadth0', 'dispersion2', 'limit1', 'margin1', 'momentum2', 'vol0'],
+    );
+});
+
+test('selectBaselineCells：档位不命中 / status 非 ok / 分位非 finite 均被排除', () => {
+    const { inputs, cutoff } = buildLongInputs();
+    const cells = cellsAt(inputs, cutoff, 20);
+    const buckets = { breadth: 0, limit: 1, momentum: 2, vol: 0, margin: 1, dispersion: 2 };
+
+    // 档位不命中：当日 breadth 是 1 档，而格子只有 0 档
+    const miss = selectBaselineCells(cells, { ...buckets, breadth: 1 }, 20);
+    assert.equal(miss.some((c) => c.dim === 'breadth'), false);
+    assert.equal(miss.length, 5);
+
+    // status 不是 ok（样本不足的格子不能当历史分布展示）
+    const insufficient = cells.map((c) => (c.dim === 'limit' ? { ...c, status: 'insufficient' } : c));
+    assert.equal(selectBaselineCells(insufficient, buckets, 20).some((c) => c.dim === 'limit'), false);
+
+    // 分位非 finite
+    const nanP50 = cells.map((c) => (c.dim === 'momentum' ? { ...c, p50: Number.NaN } : c));
+    assert.equal(selectBaselineCells(nanP50, buckets, 20).some((c) => c.dim === 'momentum'), false);
+
+    // horizon 不匹配
+    assert.equal(selectBaselineCells(cells, buckets, 5).length, 0);
 });

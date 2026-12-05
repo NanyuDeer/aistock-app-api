@@ -17,7 +17,6 @@
 
 import pool from '../src/core/db';
 import { assertBackfillWindow, assertIndexCoverage } from '../src/modules/insight/backfillGuard';
-import { selectCells } from '../src/modules/insight/claimEmission';
 import {
     buildBaselineItem,
     buildInsight,
@@ -34,7 +33,7 @@ import {
     loadStates,
     seriesUpTo,
 } from '../src/modules/insight/marketInsightSource';
-import { cellsAt, type PitInputs } from '../src/modules/insight/pitBaseline';
+import { cellsAt, selectBaselineCells, type PitInputs } from '../src/modules/insight/pitBaseline';
 
 const HORIZON_DAYS = 20;
 /** 回填窗口上限：超过就不是"补几天"，而是"重算历史"，应走独立工单 */
@@ -127,7 +126,8 @@ async function main(): Promise<void> {
         // PIT：只用 ≤ state.date 且 h 日窗口完整的样本重算当日基线
         const cells = cellsAt(pit, state.date, HORIZON_DAYS);
         const history = seriesUpTo(series, state.date);
-        const baseline = selectCells(cells, state.buckets, HORIZON_DAYS).map(buildBaselineItem);
+        // 研判层专用选择器：PIT 格子 CI 恒 null，不能套 claim 发射的 CI 门槛
+        const baseline = selectBaselineCells(cells, state.buckets, HORIZON_DAYS).map(buildBaselineItem);
         const insight = buildInsight({
             state,
             rarity: rarityMap.get(state.date) ?? null,
