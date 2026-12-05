@@ -31,6 +31,7 @@ import {
 import { TradingCalendarService } from '../../shared/utils/TradingCalendarService';
 import { shanghaiDateYyyymmdd, shanghaiHourMinute } from '../../shared/utils/shanghaiTime';
 import { getStateRarity, type StateRarityFact } from './stateRarity';
+import { computeBreadthPctStats } from './marketBreadthStats';
 
 // ============================================================================
 // 对外类型定义
@@ -128,6 +129,14 @@ export interface CloseMarketSnapshot {
         decline_count: number;
         flat_count: number;
         advance_ratio: number;
+        /**
+         * 等权涨跌幅（%）= 当日全部 A 股 pct_chg 算术平均（S13/F1）。
+         * 与 indexes 里带权重的指数一起，用来判断「权重拖累 vs 普跌」。
+         * 加性字段：旧快照/旧缓存没有它，Python 侧按缺失降级，不报错。
+         */
+        equal_weight_change_pct: number;
+        /** 中位涨跌幅（%），用于识别新股/极端值对均值的扭曲。 */
+        median_change_pct: number;
         source: 'tushare:daily';
     };
     turnover: {
@@ -741,6 +750,7 @@ export async function getTodayCloseSnapshot(nowOverride?: Date): Promise<CloseMa
     }
     const totalCount = currentRows.length;
     const advanceRatio = totalCount > 0 ? advanceCount / totalCount : 0;
+    const breadthPctStats = computeBreadthPctStats(currentRows);
 
     // ---- 5. 成交额（amount 千元 → 元）及环比 ----
     const amountYuan = sumAmountYuan(currentRows);
@@ -787,6 +797,8 @@ export async function getTodayCloseSnapshot(nowOverride?: Date): Promise<CloseMa
             decline_count: declineCount,
             flat_count: flatCount,
             advance_ratio: advanceRatio,
+            equal_weight_change_pct: breadthPctStats.equal_weight_change_pct,
+            median_change_pct: breadthPctStats.median_change_pct,
             source: 'tushare:daily',
         },
         turnover: {
