@@ -43,6 +43,8 @@ export interface PurgeFacts {
     episodeId: number | null;
     episodeDays: number | null;
     eventKind: 'complete' | null;
+    /** 余额较前一交易日变动（小数，如 0.004）；缺失为 null */
+    balanceDeltaPct: number | null;
 }
 
 export interface BaselineItem {
@@ -190,9 +192,12 @@ export function buildBaselineItem(cell: FrdCell): BaselineItem {
     const dim = DIM_LABELS[cell.dim] ?? cell.dim;
     const bucket = BUCKET_LABELS[cell.bucket] ?? `第 ${cell.bucket} 档`;
     const caliber = CALIBER_LABELS[cell.caliber] ?? cell.caliber;
+    // 「过去十年 42 次」必须能回答「哪十年、哪批格子」：匹配条件/标的/窗口/样本范围全部公开
+    const scope = `匹配条件：${dim}=${bucket}；标的：${caliber}；窗口：${cell.horizon} 日；`
+        + `样本 ${cell.nEff} 个独立块，${cell.dateMin}~${cell.dateMax}`;
     return {
         cell: `${cell.dim}${cell.bucket}/${cell.caliber}/h${cell.horizon}`,
-        text: `${dim}${bucket}下，${cell.horizon} 日${caliber}中位数 ${pct(cell.p50, 2)}，P(涨) ${ratio(cell.probUp)}`,
+        text: `${dim}${bucket}下，${cell.horizon} 日${caliber}中位数 ${pct(cell.p50, 2)}，P(涨) ${ratio(cell.probUp)}（${scope}）`,
         n_eff: cell.nEff,
         p25: cell.p25,
         p50: cell.p50,
@@ -203,23 +208,41 @@ export function buildBaselineItem(cell: FrdCell): BaselineItem {
     };
 }
 
-/** 约束：出清状态；缺数据就明说 */
+/**
+ * 约束：两段式——余额的**相对位置** 与 当日的**资金动向**，只有前者恒定存在。
+ *
+ * 分开的原因：`phase` 描述的是「余额距一年高点有多远、在不在回合里」，那是位置；
+ * 当日余额比前一天多了还是少了，是另一件事。老实现把位置写成「两融仍在出清」，
+ * 读的人很容易当成「今天融资盘还在卖」。资金变动缺失时整段省略——写「未知」
+ * 会让人以为查过但没有，而事实是没取到。
+ *
+ * 第二段只陈述数字，禁止写「加仓 / 撤资 / 流入 / 流出」：那是解释，不是事实。
+ */
 export function buildConstraint(purge: PurgeFacts | null, targetDate?: string | null): string {
     if (purge === null) return '无出清数据（margin_purge_daily 尚无该日）';
-    // 两融 T+1：出清行天然早一天。不标出来，读的人会以为「约束」说的是当天杠杆。
-    const lag = targetDate && purge.as_of !== targetDate ? `（两融数据截至 ${purge.as_of}）` : '';
 
     const dd = purge.drawdown === null ? '回撤未知' : `距一年高点 ${pct(purge.drawdown)}`;
-    if (purge.phase === 'none') return `杠杆不在出清区间（${dd}）${lag}`;
+    let position: string;
+    if (purge.phase === 'none') {
+        position = `余额位置：不在出清区间（${dd}）`;
+    } else {
+        const episode = purge.episodeId === null
+            ? ''
+            : `，第 ${purge.episodeId} 个回合${purge.episodeDays === null ? '' : `第 ${purge.episodeDays} 个交易日`}`;
+        const phaseText = purge.phase === 'purging' ? '仍在出清' : '出清回补中';
+        const event = purge.eventKind === 'complete'
+            ? '；今日余额上穿 20 日均线，出现出清完成信号（历史样本不足 10，不作结论）'
+            : '';
+        position = `余额位置：${dd}${episode}，${phaseText}${event}`;
+    }
 
-    const episode = purge.episodeId === null
-        ? ''
-        : `，第 ${purge.episodeId} 个回合${purge.episodeDays === null ? '' : `第 ${purge.episodeDays} 个交易日`}`;
-    const head = purge.phase === 'purging' ? '两融仍在出清' : '出清回补中';
-    const event = purge.eventKind === 'complete'
-        ? '；今日余额上穿 20 日均线，出现出清完成信号（历史样本不足 10，不作结论）'
-        : '';
-    return `${head}：${dd}${episode}${event}${lag}`;
+    const lines = [position];
+    if (purge.balanceDeltaPct !== null) {
+        lines.push(`资金动向：余额较前一日 ${pct(purge.balanceDeltaPct, 2)}`);
+    }
+    // 两融 T+1：出清行天然早一天。不标出来，读的人会以为整段说的都是当日杠杆。
+    if (targetDate && purge.as_of !== targetDate) lines.push(`（两融数据截至 ${purge.as_of}）`);
+    return lines.join('\n');
 }
 
 export interface InvalidationDetail {

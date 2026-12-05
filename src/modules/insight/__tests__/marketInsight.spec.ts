@@ -50,7 +50,7 @@ function cell(over: Partial<FrdCell> = {}): FrdCell {
 function purge(over: Partial<PurgeFacts> = {}): PurgeFacts {
     return {
         as_of: '2026-11-30', phase: 'purging', drawdown: -0.2963, episodeId: 19,
-        episodeDays: 90, eventKind: null, ...over,
+        episodeDays: 90, eventKind: null, balanceDeltaPct: 0.004, ...over,
     };
 }
 
@@ -73,11 +73,27 @@ test('约束按出清阶段生成，完成信号只在事件日出现', () => {
     assert.equal(buildConstraint(null), '无出清数据（margin_purge_daily 尚无该日）');
     assert.ok(buildConstraint(purge({ phase: 'none' })).includes('不在出清区间'));
     const purging = buildConstraint(purge());
-    assert.ok(purging.includes('两融仍在出清'));
+    assert.ok(purging.includes('仍在出清'));
     assert.ok(purging.includes('第 19 个回合第 90 个交易日'));
     assert.ok(!purging.includes('完成信号'));
     assert.ok(buildConstraint(purge({ eventKind: 'complete' })).includes('出清完成信号'));
     assert.ok(buildConstraint(purge({ phase: 'easing' })).includes('出清回补中'));
+});
+
+test('约束段分开余额位置与资金动向，不用解释性动词', () => {
+    const text = buildConstraint(purge({ balanceDeltaPct: 0.004 }));
+    assert.ok(text.includes('余额位置'), text);
+    assert.ok(text.includes('资金动向：余额较前一日 +0.40%'), text);
+    for (const word of ['加仓', '撤资', '流入', '流出']) {
+        assert.ok(!text.includes(word), `「${word}」不应出现在约束段：${text}`);
+    }
+});
+
+test('余额变动缺失时只写余额位置，不写资金动向也不写未知', () => {
+    const text = buildConstraint(purge({ balanceDeltaPct: null }));
+    assert.ok(text.includes('余额位置'), text);
+    assert.ok(!text.includes('资金动向'), text);
+    assert.ok(!text.includes('未知'), text);
 });
 
 test('失效条件：未触发写绝对式，阈值由当日数值推且有下限', () => {
@@ -167,10 +183,22 @@ test('buildInsight 的失效条件与观察窗口一一对应，全废时进 deg
 test('基线一条一段话，不做综合分', () => {
     const item = buildBaselineItem(cell());
     assert.equal(item.cell, 'limit0/ew_all/h20');
-    assert.equal(item.text, '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%');
+    assert.equal(
+        item.text,
+        '涨跌停低位下，20 日全市场等权中位数 +1.41%，P(涨) 60.0%'
+        + '（匹配条件：涨跌停=低位；标的：全市场等权；窗口：20 日；样本 109 个独立块，2016-01-04~2026-10-31）',
+    );
     assert.equal(item.n_eff, 109);
     // 区间图要数字，不能只给文案
     assert.deepEqual([item.p25, item.p50, item.p75, item.prob_up], [-0.0258, 0.0141, 0.0578, 0.6004]);
+});
+
+test('基线公开匹配条件、标的、窗口与样本范围', () => {
+    const { text } = buildBaselineItem(cell());
+    assert.ok(text.includes('匹配条件：涨跌停=低位'), text);
+    assert.ok(text.includes('标的：全市场等权'), text);
+    assert.ok(text.includes('窗口：20 日'), text);
+    assert.ok(text.includes('样本 109 个独立块，2016-01-04~2026-10-31'), text);
 });
 
 test('缺输入不阻断，但必须进 degraded 并在约束里说明', () => {

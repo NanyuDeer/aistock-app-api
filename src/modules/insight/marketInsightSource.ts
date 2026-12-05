@@ -134,16 +134,52 @@ export async function loadRarityMap(dates: string[]): Promise<Map<string, Rarity
     return out;
 }
 
+/** 两融口径与 build-margin-purge.ts 一致：只取沪深两市，融资融券余额 */
+const MARGIN_EXCHANGES = ['SSE', 'SZSE'];
+
+/**
+ * 两融余额逐日变动：sum(rzrqye) 当日 / 前一交易日 − 1。
+ *
+ * 与出清状态机读同一条余额序列（SSE+SZSE），保证「余额位置」的回撤与「资金动向」
+ * 的变动说的是同一件东西。LAG 必须覆盖全表再筛日期——若先按 dates 过滤，
+ * 区间的第一天会拿不到前一交易日，变动被误判为缺失。
+ * 缺前值（最早一行 / rzrqye 为 NULL）给 null，**不填 0**：0 会被读成「没动」。
+ */
+async function loadBalanceDeltaMap(dates: string[] | null): Promise<Map<string, number | null>> {
+    const r = await pool.query(
+        `WITH bal AS (
+             SELECT trade_date, sum(rzrqye)::float8 AS b
+               FROM margin_daily
+              WHERE exchange_id = ANY($2::text[])
+              GROUP BY trade_date
+         ), delta AS (
+             SELECT trade_date,
+                    b / NULLIF(LAG(b) OVER (ORDER BY trade_date), 0) - 1 AS delta
+               FROM bal
+         )
+         SELECT trade_date::text AS d, delta
+           FROM delta
+          WHERE $1::date[] IS NULL OR trade_date = ANY($1::date[])`,
+        [dates, MARGIN_EXCHANGES],
+    );
+    const out = new Map<string, number | null>();
+    for (const x of r.rows) out.set(String(x.d), num(x.delta));
+    return out;
+}
+
 export async function loadPurgeMap(dates: string[]): Promise<Map<string, PurgeFacts>> {
     const out = new Map<string, PurgeFacts>();
     if (dates.length === 0) return out;
-    const r = await pool.query(
-        `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
-                episode_id, episode_days, event_kind
-           FROM margin_purge_daily
-          WHERE trade_date = ANY($1::date[])`,
-        [dates],
-    );
+    const [r, deltas] = await Promise.all([
+        pool.query(
+            `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
+                    episode_id, episode_days, event_kind
+               FROM margin_purge_daily
+              WHERE trade_date = ANY($1::date[])`,
+            [dates],
+        ),
+        loadBalanceDeltaMap(dates),
+    ]);
     for (const x of r.rows) {
         out.set(x.d, {
             as_of: String(x.d),
@@ -152,6 +188,7 @@ export async function loadPurgeMap(dates: string[]): Promise<Map<string, PurgeFa
             episodeId: num(x.episode_id),
             episodeDays: num(x.episode_days),
             eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+            balanceDeltaPct: deltas.get(String(x.d)) ?? null,
         });
     }
     return out;
@@ -184,6 +221,7 @@ export async function loadLatestPurgeOnOrBefore(
     if (!x) return null;
     const lagMs = Date.parse(`${date}T00:00:00Z`) - Date.parse(`${x.d}T00:00:00Z`);
     if (lagMs > maxLagDays * 86400000) return null;
+    const deltas = await loadBalanceDeltaMap([String(x.d)]);
     return {
         as_of: String(x.d),
         phase: String(x.phase) as PurgeFacts['phase'],
@@ -191,6 +229,7 @@ export async function loadLatestPurgeOnOrBefore(
         episodeId: num(x.episode_id),
         episodeDays: num(x.episode_days),
         eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+        balanceDeltaPct: deltas.get(String(x.d)) ?? null,
     };
 }
 
@@ -201,12 +240,15 @@ export async function loadLatestPurgeOnOrBefore(
  * 一次读全表在内存里回看即可（见脚本的 purgeOnOrBefore）。
  */
 export async function loadAllPurge(): Promise<Map<string, PurgeFacts>> {
-    const r = await pool.query(
-        `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
-                episode_id, episode_days, event_kind
-           FROM margin_purge_daily
-          ORDER BY trade_date ASC`,
-    );
+    const [r, deltas] = await Promise.all([
+        pool.query(
+            `SELECT trade_date::text AS d, phase, drawdown::float8 AS drawdown,
+                    episode_id, episode_days, event_kind
+               FROM margin_purge_daily
+              ORDER BY trade_date ASC`,
+        ),
+        loadBalanceDeltaMap(null),
+    ]);
     const out = new Map<string, PurgeFacts>();
     for (const x of r.rows) {
         out.set(String(x.d), {
@@ -216,6 +258,7 @@ export async function loadAllPurge(): Promise<Map<string, PurgeFacts>> {
             episodeId: num(x.episode_id),
             episodeDays: num(x.episode_days),
             eventKind: (x.event_kind ?? null) as PurgeFacts['eventKind'],
+            balanceDeltaPct: deltas.get(String(x.d)) ?? null,
         });
     }
     return out;
