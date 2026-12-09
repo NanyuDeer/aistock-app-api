@@ -303,6 +303,7 @@ Python Agent 服务通过以下接口获取 A 股数据（需携带 `X-Internal-
 | `DELETE /internal/calendar/events` | market_calendar_events | **事件日历删行（2026-09-22 新增）**：按 `{event_date, title}` 服务端算 dedupHash 删行，返回 `{deleted}`；不存在幂等 200（候选 rejected 清场/种子删除/误录清理） |
 | `GET /internal/calendar/earnings-density` | market_calendar_events | 业绩披露密度（earnings-density，rhythm-master 择时用） |
 | `GET /internal/fear-greed` | 聚合指标 | 恐惧贪婪指数（rhythm-master 情绪维度） |
+| `GET /internal/macro/expectation-pit?indicator=&period=&cutoff=` | `macro_expectation_snapshots`（V1-M1 追加台账） | **宏观预期 PIT 只读读数**（2026-12-09 新增）：`cutoff` 必填且必须带 `Z` 或明确 UTC 偏移（无时区/纯日期/不存在的日历日 400），`period` 必须合法 `YYYY-MM`（00/13 月 400）；`indicator` 本批仅 `CN_CPI_YOY`。**两段查询**：先按 `indicator+period` 定位 `item_id`，再取这些 item 在同一 supplier 下、`observed_at <= cutoff` 的**全期**可见观测（不按 period 过滤），先按 `(observed_at, id)` 推导漂移、后筛目标期间投影；因此同 item 跨期口径变化能落 `mapping_drift`。表里不存派生值（迁移 `042` 已删）。**严格 B + 首期只交付台账**：`release_proof` 恒假、`projection.allowed` 恒 false → Q3 输出 insufficient。写入开关 `MACRO_SNAPSHOT_WRITE`（默认 0；关=只写旧表）。迁移顺序 `041`（建表）→ `042`（删写时派生列），人工 psql 执行 |
 | `POST /internal/event-entities` | event_entities | Event Entity 物化 upsert（canonical_event_key 确定性幂等；响应含权威 `event_id`/`event_status`；`impact_sectors` 可选字符串数组，缺省 null → 冲突时保留原值；信封恒 code:200——禁止 code:0） |
 | `GET /internal/event-entities` | event_entities | Event Entity 列表查询（status/dateFrom/dateTo 组合；status 读时重算；响应 `data.items`） |
 | `POST /api/internal/attribution-feedback` | attribution_feedback_signals | **溯源弱反馈审计上报**（Task 7.1，2026-09-17）：body `{date, unit_key, mode, sample_size, hit_count, miss_count, hit_rate, suggestion, detail}`；`(date, unit_key)` upsert 幂等；**注意路径带 `/api` 前缀**（该 router 挂在 `/api` 下，同 attribution-chain）；本期只有观测层（不应用权重） |
@@ -413,7 +414,7 @@ Python Agent 服务通过以下接口获取 A 股数据（需携带 `X-Internal-
 | 15:35 | 板块轮动榜同步 | RotationBoardStore.syncRotationHistory（交易日收盘后增量，幂等；首次部署启动时自动回填近140交易日） |
 | 15:50 | 事件影响存活度 | EventImpactVitalityService.runVitalityDaily（交易日守卫；`VITALITY_ENABLED` 默认 true 生产启用，显式设 false 可关闭计算） |
 | 19:05 | 收盘后任务 | — |
-| 20:30 | 宏观预期快照 | `fetchAndStoreWithRetry(7)` 落 `macro_expectations`（今日 + 未来 7 天，point-in-time 回溯供 M1 预期差）；**不挂交易日守卫**，重试后失败会醒目告警 |
+| 20:30 | 宏观预期快照 | `fetchAndStoreWithRetry(7)` 落 `macro_expectations`（今日 + 未来 7 天，point-in-time 回溯供 M1 预期差）；**不挂交易日守卫**，重试后失败会醒目告警。**2026-12-09 起加性**：`MACRO_SNAPSHOT_WRITE=1` 时在同一次调度里追加写 `macro_expectation_snapshots`（仅 `CN_CPI_YOY`），新表失败只告警、不影响旧表与后续调度 |
 
 > 所有 cron 任务必须指定 `{ timezone: 'Asia/Shanghai' }`。
 >

@@ -26,13 +26,25 @@ const WATCH_COUNTRIES = new Set(['中国', '美国']);
 const MIN_IMPORTANCE = 3;
 
 export interface RawCalendarItem {
+    id?: number;
     country?: string;
     title?: string;
     previous?: string | number;
     forecast?: string | number;
     actual?: string | number;
+    revised?: string | number;
     importance?: string | number;
     public_date?: number;
+    /** 统计期首日（如 11月CPI = 2026-11-01）。比「标题月份 + 抓取年」可靠。 */
+    observation_date?: string;
+    /** 指标序列 id（如 CN111275 = CPI 同比）；与 id（单次发布）不同。 */
+    wscn_ticker?: string;
+    /** 频率（"月"/"季"），**不是**统计期；统计期见 observation_date。 */
+    period?: string;
+    calendar_type?: string;
+    calendar_key?: string;
+    uri?: string;
+    deleted_at?: number | null;
     unit?: string;
 }
 
@@ -98,29 +110,59 @@ const COUNTRY_PREFIX: Record<string, string> = {
     日本: 'JP',
 };
 
-function toNumber(value: unknown): number | null {
-    if (value === null || value === undefined || value === '') return null;
-    const parsed = Number(String(value).replace(/,/g, ''));
+/**
+ * 数值解析：**区分「缺失」与「真的等于零」**。
+ *
+ * 上游把没有值写成空串；也有人会写纯空白或纯逗号（千分位残留）。
+ * 这些一律按缺失（null）处理——`Number('')` 与 `Number('  ')` 都等于 0，
+ * 直接转会把「没有预期」变成「预期就是 0」，预期差随之全错。
+ * 合法的 0 与 "0" 必须保留为 0。
+ */
+export function toNumber(value: unknown): number | null {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    if (text === '') return null;
+    const cleaned = text.replace(/,/g, '').trim();
+    if (cleaned === '') return null;
+    const parsed = Number(cleaned);
     return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * 指标键匹配（**单一事实源**）。
+ *
+ * `normalizeIndicator` 与 V1-M1 快照采集（`macroSnapshotService`）都从这里取指标键，
+ * 避免两张表用两套正则，进而让同一个上游条目在两张表里变成两个指标。
+ *
+ * 返回 `null` 表示规则未覆盖——宁可缺，不造错键。
+ */
+export function matchIndicatorRule(
+    title: string,
+    country: string,
+): { indicator: string; ruleUnit: string } | null {
+    const prefix = COUNTRY_PREFIX[country];
+    if (!prefix) return null;
+
+    const rule = INDICATOR_RULES.find((item) => item.pattern.test(title));
+    if (!rule) return null;
+
+    return { indicator: `${prefix}_${rule.key}`, ruleUnit: rule.unit };
 }
 
 /**
  * 把「10月CPI同比」归一成 { indicator: CN_CPI_YOY, period: 2026-10 }。
  *
  * 统计期取标题中第一个「N月」；年份取快照日期的年份。
- * 跨年场景（1 月抓去年 12 月数据）会有偏差，但当前只做日频归因，
- * 同年内足够；真需要精确时用 publish_at 反推。
+ * 跨年场景（1 月抓去年 12 月数据）会有偏差——**仅旧表沿用此口径**；
+ * V1-M1 快照表改用 `observation_date` 优先 + 跨年修正（见 macroSnapshotService）。
  */
 export function normalizeIndicator(
     title: string,
     country: string,
     asOf: Date,
 ): { indicator: string; period: string; unit: string } | null {
-    const prefix = COUNTRY_PREFIX[country];
-    if (!prefix) return null;
-
-    const rule = INDICATOR_RULES.find((item) => item.pattern.test(title));
-    if (!rule) return null;
+    const matched = matchIndicatorRule(title, country);
+    if (!matched) return null;
 
     const monthMatch = title.match(/(\d{1,2})月/);
     if (!monthMatch) return null;
@@ -129,9 +171,9 @@ export function normalizeIndicator(
 
     const year = asOf.getUTCFullYear();
     return {
-        indicator: `${prefix}_${rule.key}`,
+        indicator: matched.indicator,
         period: `${year}-${String(month).padStart(2, '0')}`,
-        unit: rule.unit,
+        unit: matched.ruleUnit,
     };
 }
 
