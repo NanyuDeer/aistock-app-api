@@ -1,0 +1,190 @@
+/**
+ * GET /internal/macro/expectation-pit — V1-M1 宏观预期 PIT 只读读数
+ *
+ * 用例：
+ * 1. 缺 cutoff → 400（cutoff 不设默认值：默认「现在」会让回放前视）
+ * 2. period 非 YYYY-MM → 400；cutoff 非 ISO → 400
+ * 3. 带 token 的正常请求 → 200，且只返回 cutoff 前已收到的观测
+ * 4. 无 token → 401（沿用 router 级 verifyInternalToken，本批未改动鉴权）
+ * 5. 查询异常 → 502
+ *
+ * Mock 策略：monkey-patch `core/db` 的 pool.query（路由持有同一 pool 对象引用）。
+ */
+import { describe, it, after, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'http';
+import type { AddressInfo } from 'net';
+import express, { type Express } from 'express';
+import pool from '../../db';
+import redis from '../../redis';
+import internalRouter from '../internal';
+
+const INTERNAL_TOKEN =
+    process.env.INTERNAL_API_TOKEN || process.env.INTERNAL_TOKEN || 'change-me-in-production';
+
+interface CallResult {
+    status: number;
+    json: { code?: number; data?: Record<string, unknown>; message?: string } | null;
+}
+
+function buildApp(): Express {
+    const app = express();
+    app.use(express.json());
+    app.use('/internal', internalRouter);
+    return app;
+}
+
+function call(app: Express, path: string, token: string | null = INTERNAL_TOKEN): Promise<CallResult> {
+    return new Promise((resolve, reject) => {
+        const server = app.listen(0, '127.0.0.1', () => {
+            const addr = server.address() as AddressInfo;
+            const headers: Record<string, string> = {};
+            if (token !== null) headers['X-Internal-Token'] = token;
+            const req = http.request(
+                { method: 'GET', hostname: '127.0.0.1', port: addr.port, path, headers },
+                (res) => {
+                    const chunks: Buffer[] = [];
+                    res.on('data', (chunk: Buffer) => chunks.push(chunk));
+                    res.on('end', () => {
+                        server.close();
+                        const text = Buffer.concat(chunks).toString('utf8');
+                        let json: CallResult['json'] = null;
+                        try {
+                            json = JSON.parse(text) as CallResult['json'];
+                        } catch {
+                            /* not JSON */
+                        }
+                        resolve({ status: res.statusCode ?? 0, json });
+                    });
+                    res.on('error', (err) => {
+                        server.close();
+                        reject(err);
+                    });
+                },
+            );
+            req.on('error', (err) => {
+                server.close();
+                reject(err);
+            });
+            req.end();
+        });
+        server.on('error', reject);
+    });
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const originalQuery = (pool as any).query.bind(pool);
+
+const ROW = {
+    item_id: '1599940',
+    series_key: 'CN111275',
+    indicator: 'CN_CPI_YOY',
+    period: '2026-11',
+    observed_at: new Date('2026-12-09T12:47:00.000Z'),
+    public_date: new Date('2026-12-09T01:30:00.000Z'),
+    previous_public_date: null,
+    public_date_changed: false,
+    public_date_drift_sec: null,
+    forecast_value: '0.6',
+    actual_value: '0.6',
+    revised_value: null,
+    previous_value: '0.7',
+    unit: '%',
+    mapping_drift: false,
+    source_ref: 'wscn:macrodatas:1599940',
+};
+
+function stubQuery(result: { rows: unknown[] } | Error): void {
+    (pool as any).query = () => {
+        if (result instanceof Error) return Promise.reject(result);
+        return Promise.resolve(result);
+    };
+}
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
+afterEach(() => {
+    (pool as any).query = originalQuery;
+});
+
+after(() => {
+    // 防进程挂起：CacheService 在模块加载时建了未 unref 的定时器。
+    redis.disconnect();
+});
+
+const BASE = '/internal/macro/expectation-pit';
+
+describe('GET /internal/macro/expectation-pit', () => {
+    it('缺 cutoff → 400', async () => {
+        const result = await call(buildApp(), `${BASE}?indicator=CN_CPI_YOY&period=2026-11`);
+        assert.equal(result.status, 400);
+        assert.match(result.json?.message ?? '', /cutoff is required/);
+    });
+
+    it('period 非 YYYY-MM → 400', async () => {
+        const result = await call(
+            buildApp(),
+            `${BASE}?indicator=CN_CPI_YOY&period=2026-11-01&cutoff=2026-12-09T21:02:00%2B08:00`,
+        );
+        assert.equal(result.status, 400);
+        assert.match(result.json?.message ?? '', /period is required/);
+    });
+
+    it('cutoff 非 ISO → 400', async () => {
+        const result = await call(
+            buildApp(),
+            `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=not-a-time`,
+        );
+        assert.equal(result.status, 400);
+        assert.match(result.json?.message ?? '', /invalid cutoff/);
+    });
+
+    it('缺 indicator → 400', async () => {
+        const result = await call(buildApp(), `${BASE}?period=2026-11&cutoff=2026-12-09T21:02:00%2B08:00`);
+        assert.equal(result.status, 400);
+        assert.match(result.json?.message ?? '', /indicator is required/);
+    });
+
+    it('正常请求 → 200 且只投影 cutoff 前的观测（真实 11月CPI 样本形状）', async () => {
+        stubQuery({ rows: [ROW] });
+        const result = await call(
+            buildApp(),
+            `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=2026-12-09T21:02:00%2B08:00`,
+        );
+        assert.equal(result.status, 200);
+        assert.equal(result.json?.code, 200);
+        const data = result.json?.data as Record<string, unknown>;
+        assert.equal(data.indicator, 'CN_CPI_YOY');
+        assert.equal(data.visible_rows, 1);
+        assert.equal(data.post_hoc, true);
+        assert.deepEqual(
+            (data.projection as { allowed: boolean }).allowed,
+            false,
+        );
+        const blockers = (data.projection as { blockers: string[] }).blockers;
+        assert.ok(blockers.includes('actual_release_time_unproven'));
+        assert.ok(blockers.includes('first_actual_unverified'));
+        // 禁止把观测时刻当 published_at：响应里根本没有 published_at 字段
+        assert.equal('published_at' in data, false);
+    });
+
+    it('无 token → 403（沿用 router 级 verifyInternalToken，本批未改动鉴权）', async () => {
+        stubQuery({ rows: [ROW] });
+        const result = await call(
+            buildApp(),
+            `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=2026-12-09T21:02:00%2B08:00`,
+            null,
+        );
+        assert.equal(result.status, 403);
+        assert.equal(result.json?.code, 403);
+    });
+
+    it('查询异常 → 502', async () => {
+        stubQuery(new Error('db down'));
+        const result = await call(
+            buildApp(),
+            `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=2026-12-09T21:02:00%2B08:00`,
+        );
+        assert.equal(result.status, 502);
+        assert.match(result.json?.message ?? '', /db down/);
+    });
+});

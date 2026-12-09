@@ -21,6 +21,7 @@ import { StockMonitorService } from '../../modules/monitor/service'
 import { TrendScoreService } from '../../modules/monitor/TrendScoreService'
 import { IndustryKGService, INDUSTRY_GRAPH_VERSION } from '../../modules/monitor/IndustryKGService'
 import { buildCausalInputs } from '../../modules/causal/causalInputsService'
+import { queryExpectationPit } from '../../modules/causal/macroSnapshotService'
 import { getMappings, getMappingsByDate, isValidDateParam, upsertMappings } from '../../modules/causal/eventNodeMappingService'
 import { buildBriefEnvelope, buildMiddayEnvelope } from './briefingEnvelope'
 import {
@@ -1185,6 +1186,52 @@ router.post('/market/causal-inputs', async (req: Request, res: Response) => {
     } catch (err: unknown) {
         console.error('[Internal] market/causal-inputs error:', errMsg(err))
         res.status(500).json({ code: -1, message: errMsg(err) })
+    }
+})
+
+/**
+ * GET /internal/macro/expectation-pit
+ *
+ * 宏观预期追加式台账的 PIT 只读读数（V1-M1）。**只返回 cutoff 前已收到的观测**：
+ * `observed_at > cutoff` 的行对本次判定不存在，因此本接口不会因「事后重抓」而前视。
+ *
+ * query:
+ *   indicator  必填，本批仅 CN_CPI_YOY
+ *   period     必填，YYYY-MM（统计期）
+ *   cutoff     必填，ISO 8601 带时区。**不设默认值**——默认「现在」会让回放偷偷前视。
+ *
+ * 200: { code: 200, data: PitProjection }；无数据 → 200 + visible_rows=0（不 404）
+ * 400: 参数缺失/格式非法；502: 查询异常
+ *
+ * 语义边界（严格 B）：`public_date` 是供应商日历字段，漂移只进 `calendar.changes`；
+ * 实际公布时刻与首发值必须由可复核来源同时证明，否则 `projection.allowed=false`
+ * 且 blockers 含 `actual_release_time_unproven` / `first_actual_unverified`。
+ */
+router.get('/macro/expectation-pit', async (req: Request, res: Response) => {
+    const indicator = (queryStr(req, 'indicator') ?? '').trim()
+    const period = (queryStr(req, 'period') ?? '').trim()
+    const cutoffRaw = (queryStr(req, 'cutoff') ?? '').trim()
+
+    if (!indicator) {
+        return res.status(400).json({ code: 400, message: 'indicator is required' })
+    }
+    if (!/^\d{4}-\d{2}$/.test(period)) {
+        return res.status(400).json({ code: 400, message: 'period is required (YYYY-MM)' })
+    }
+    if (!cutoffRaw) {
+        return res.status(400).json({ code: 400, message: 'cutoff is required (ISO 8601 with timezone)' })
+    }
+    const cutoff = new Date(cutoffRaw)
+    if (Number.isNaN(cutoff.getTime())) {
+        return res.status(400).json({ code: 400, message: 'invalid cutoff (expected ISO 8601)' })
+    }
+
+    try {
+        const data = await queryExpectationPit({ indicator, period, cutoff })
+        res.json({ code: 200, data })
+    } catch (err: unknown) {
+        console.error('[Internal] macro/expectation-pit error:', errMsg(err))
+        res.status(502).json({ code: 502, message: errMsg(err) })
     }
 })
 

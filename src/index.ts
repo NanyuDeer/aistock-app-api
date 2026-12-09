@@ -138,6 +138,7 @@ import { runIfTradingDay } from './shared/utils/cronGuards';
 import { tradingCalendarStore } from './shared/utils/tradingCalendarStore';
 import { TradingCalendarRefreshService } from './modules/market/TradingCalendarRefreshService';
 import { fetchAndStoreWithRetry } from './modules/causal/macroExpectationService';
+import { captureSnapshots, isSnapshotWriteEnabled } from './modules/causal/macroSnapshotService';
 
 // core 基础设施
 import { ConfigController } from './core/routes/configController';
@@ -758,6 +759,26 @@ cron.schedule('30 0 * * *', async () => {
 // 接口的历史 forecast 字段会被清空（实测：两个月前的指标只剩前值与实际值）。
 cron.schedule('30 20 * * *', async () => {
     await fetchAndStoreWithRetry(7);
+
+    // V1-M1 追加式台账（MACRO_SNAPSHOT_WRITE=1 才写，默认关）。
+    // 与旧表双写、互不影响：新表失败只告警，不回滚旧表行为，也不影响下一次调度。
+    if (!isSnapshotWriteEnabled()) return;
+    try {
+        const shanghaiToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+        const windowEnd = new Date(Date.parse(shanghaiToday) + 8 * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+        const captured = await captureSnapshots({ start: shanghaiToday, end: windowEnd });
+        console.log(
+            `[MacroSnapshot] batch=${captured.batchId} observed_at=${captured.observedAt} ` +
+                `rows=${captured.candidateRows} written=${captured.written}`,
+        );
+    } catch (err: unknown) {
+        console.error(
+            '[MacroSnapshot] 追加台账写入失败（旧表已写入，不影响下游）:',
+            err instanceof Error ? err.message : String(err),
+        );
+    }
 }, { timezone: 'Asia/Shanghai' });
 
 // 用户画像自动挖掘（一期）：每日 00:30（与维护类同簇）。
