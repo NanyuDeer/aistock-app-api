@@ -91,9 +91,18 @@ const ROW = {
     source_ref: 'wscn:macrodatas:1599940',
 };
 
+/**
+ * 假库：按真实的两段查询语义应答。
+ *  - `SELECT DISTINCT item_id` → 返回目标期间的 item_id
+ *  - 其余 SELECT → 返回该 item 的可见观测行
+ */
 function stubQuery(result: { rows: unknown[] } | Error): void {
-    (pool as any).query = () => {
+    (pool as any).query = (sql: string) => {
         if (result instanceof Error) return Promise.reject(result);
+        if (sql.includes('SELECT DISTINCT item_id')) {
+            const itemIds = [...new Set(result.rows.map((row) => (row as { item_id?: unknown }).item_id))];
+            return Promise.resolve({ rows: itemIds.map((itemId) => ({ item_id: itemId })) });
+        }
         return Promise.resolve(result);
     };
 }

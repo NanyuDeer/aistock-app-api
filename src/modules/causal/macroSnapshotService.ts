@@ -94,6 +94,24 @@ export function isValidPeriod(period: string): boolean {
     return /^\d{4}-(0[1-9]|1[0-2])$/.test(period.trim());
 }
 
+/**
+ * `YYYY-MM-DD` 是否真实存在（不是只过正则）。
+ *
+ * `2026-11-31` / `2027-02-29` 都会被 `Date` 顺延成别的日期，直接写进 PG `DATE`
+ * 只会变成一条错日期的观测；必须在入口就拒掉。
+ */
+export function isValidCalendarDate(value: string): boolean {
+    const matched = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (!matched) return false;
+    const year = Number(matched[1]);
+    const month = Number(matched[2]);
+    const day = Number(matched[3]);
+    if (month < 1 || month > 12) return false;
+    // Date.UTC(year, month, 0) = 该月最后一天（month 传 1-based 时正好是上月末日）
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    return day >= 1 && day <= daysInMonth;
+}
+
 /** 标题里的统计月（"12月CPI同比" → 12）；没有返回 null。 */
 function titleMonth(title: string): number | null {
     const matched = title.match(/(\d{1,2})月/);
@@ -105,34 +123,33 @@ function titleMonth(title: string): number | null {
 /**
  * 统计期（YYYY-MM）。
  *
- * 优先 `observation_date`（统计期首日，供应商给的权威值）；缺失时用「标题月份 +
- * public_date 年份」推导，并做跨年修正：1 月抓「12月CPI」时标题月 12 > 公布月 1
- * → 归到上一年，否则会和本年 12 月串成同一期。
+ * 两条路，都不靠「抓取时间」兜底：
+ * 1. `observation_date` 存在且真实 → 直接取它的年月（供应商给的统计期首日）；
+ * 2. 否则必须「标题月份 + `public_date`」共同支持：标题给出统计月、`public_date`
+ *    给出公布年月，再做跨年修正（1 月抓「12月CPI」时标题月 12 > 公布月 1 → 归上一年）。
+ *
+ * 两者缺一（例如没有 `public_date`）就无法确认统计期，返回 null 由调用方跳过 ——
+ * 绝不能拿抓取时刻的年份顶替，那正是「1 月抓上年 12 月」错一年的来源。
  */
-export function resolvePeriod(item: RawCalendarItem, observedAt: Date): string | null {
+export function resolvePeriod(item: RawCalendarItem): string | null {
     const observationDate = String(item.observation_date ?? '').trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(observationDate)) {
+    if (isValidCalendarDate(observationDate)) {
         return observationDate.slice(0, 7);
     }
 
     const month = titleMonth(String(item.title ?? ''));
     if (month === null) return null;
+    if (typeof item.public_date !== 'number' || !Number.isFinite(item.public_date)) {
+        return null;
+    }
 
-    const publicDate =
-        typeof item.public_date === 'number' && Number.isFinite(item.public_date)
-            ? new Date(item.public_date * 1000)
-            : observedAt;
+    const publicDate = new Date(item.public_date * 1000);
     // 用上海时区的年月：public_date 是 +08:00 语义的整点。
     const shanghai = new Date(publicDate.getTime() + 8 * 3600_000);
     let year = shanghai.getUTCFullYear();
     const publicMonth = shanghai.getUTCMonth() + 1;
     if (month > publicMonth) year -= 1;
     return `${year}-${String(month).padStart(2, '0')}`;
-}
-
-function toIsoDay(value: unknown): string | null {
-    const text = String(value ?? '').trim();
-    return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
 }
 
 /** 单位归一：空串 → null（空单位不能当 "%" 用）。 */
@@ -170,6 +187,7 @@ export type SkipReason =
     | 'missing_series_key'
     | 'deleted'
     | 'missing_period'
+    | 'invalid_observation_date'
     | 'observation_date_title_conflict';
 
 export interface SkippedItem {
@@ -184,10 +202,18 @@ export interface BuildSnapshotResult {
 }
 
 /**
+ * 需要人看见的跳过原因：白名单外的指标是常态（一张日历几十个指标），不刷日志；
+ * 其余原因（统计期冲突、非法日期、缺 id/序列…）都必须留痕。
+ */
+export function toNotableSkips(skipped: SkippedItem[]): SkippedItem[] {
+    return skipped.filter((item) => item.reason !== 'not_target_indicator');
+}
+
+/**
  * 原始条目 → 待落库行（纯函数，不查库）。
  *
- * 只留白名单指标、未删除、`id` 与 `wscn_ticker` 齐备、且 `observation_date`
- * 与标题统计月不冲突的条目：缺 `id` 无法做单次发布配对，缺 `series_key` 无法跨期串联，
+ * 只留白名单指标、未删除、`id` 与 `wscn_ticker` 齐备、`observation_date` 真实存在
+ * 且与标题统计月不冲突的条目：缺 `id` 无法做单次发布配对，缺 `series_key` 无法跨期串联，
  * 统计期自相矛盾说明上游条目本身有问题 —— 宁可缺，不造错键。
  */
 export function buildSnapshotRows(
@@ -231,7 +257,19 @@ export function buildSnapshotRows(
             continue;
         }
 
-        const observationDate = toIsoDay(item.observation_date);
+        // observation_date：缺（空/纯空白）→ null，走「标题 + public_date」推导；
+        // 有值但格式或日期不真实（2026-11-31 / 2027-02-29）→ 跳过。
+        // 绝不能把不存在的日期写进 PG DATE：那会顺延成另一天，留下一条错观测。
+        const observationDateRaw = String(item.observation_date ?? '').trim();
+        let observationDate: string | null = null;
+        if (observationDateRaw !== '') {
+            if (!isValidCalendarDate(observationDateRaw)) {
+                skipped.push({ itemId, title, reason: 'invalid_observation_date' });
+                continue;
+            }
+            observationDate = observationDateRaw;
+        }
+
         // 交叉校验：observation_date 的月份必须与标题统计月一致。
         // 上游改写标题或挂错期时两者会打架；此时不能替它挑一个，只能跳过并留痕。
         if (observationDate !== null) {
@@ -243,7 +281,7 @@ export function buildSnapshotRows(
             }
         }
 
-        const period = resolvePeriod(item, observedAt);
+        const period = resolvePeriod(item);
         if (!period) {
             skipped.push({ itemId, title, reason: 'missing_period' });
             continue;
@@ -291,6 +329,12 @@ export async function saveSnapshots(rows: SnapshotRow[]): Promise<number> {
     if (rows.length === 0) return 0;
     let written = 0;
     for (const row of rows) {
+        // 兜底：非法日期绝不进 PG DATE（buildSnapshotRows 已拦，这里防有人手工构造行）。
+        if (row.observationDate !== null && !isValidCalendarDate(row.observationDate)) {
+            throw new Error(
+                `macro snapshot: invalid observation_date ${row.observationDate} (item ${row.itemId})`,
+            );
+        }
         const result = await pool.query(
             `INSERT INTO macro_expectation_snapshots
                  (batch_id, supplier, series_key, item_id, observed_at,
@@ -380,8 +424,8 @@ export async function captureSnapshots(options: {
     const batchId = randomUUID();
     const { rows, skipped } = buildSnapshotRows(items, observedAt, batchId);
     // 归一化白名单外的条目是常态（一张日历里有几十个指标），只把「本该入库却被跳过」的
-    // 原因打进日志：统计期冲突、缺 id/序列等都需要人看见。
-    const notable = skipped.filter((item) => item.reason !== 'not_target_indicator');
+    // 原因打进日志：统计期冲突、非法 observation_date、缺 id/序列等都需要人看见。
+    const notable = toNotableSkips(skipped);
     if (notable.length > 0) {
         console.warn('[MacroSnapshot] 跳过条目:', JSON.stringify(notable));
     }
@@ -406,7 +450,6 @@ export type PitBlocker =
     | 'first_actual_unverified'
     | 'unit_missing'
     | 'unit_mismatch'
-    | 'period_mismatch'
     | 'mapping_drift'
     | 'cross_item_not_paired';
 
@@ -589,41 +632,56 @@ const UNPROVEN_RELEASE_PROOF = {
 /**
  * 台账行 → PIT 读数（纯函数，不查库）。
  *
- * 判定顺序写死：
+ * 入参是**同一批 item_id 在 cutoff 前的完整可见序列**（不限 indicator/period）：
+ * 只有这样才能看到「同一条目跨期口径变化」。判定顺序写死：
+ *
  * 1. 先按 cutoff 过滤（`observed_at > cutoff` 的行对本次判定不存在）；
- * 2. 再在**可见集内**按观测顺序推导漂移（`deriveObservationChain`）；
- * 3. 选主条目：最早出现 actual 的 item_id；无 actual 时取最新观察的 item_id；
- * 4. 共识只在主条目内取「观察时刻早于该条目 public_date」的最后一条 forecast；
- * 5. 首发实际值 = 主条目最早 actual 非空的观察，后续变化追加进 `actual_changes`；
- * 6. `allowed` **恒为 false**：没有可复核的官方首发证据来源，成功路径不实现。
+ * 2. 在可见集内按 `(observed_at, id)` 排序并逐条推导漂移（`deriveObservationChain`）；
+ * 3. **先推导、后筛选**：先在完整序列上算漂移，再把目标 indicator + period 的行
+ *    交给投影（否则同 item 的旧期观测被提前丢掉，`mapping_drift` 永远看不见）；
+ * 4. 选主条目：目标行里最早出现 actual 的 item_id；无 actual 时取最新观察的 item_id；
+ * 5. 共识只在主条目内取「观察时刻早于该条目 public_date」的最后一条 forecast；
+ * 6. 首发实际值 = 主条目最早 actual 非空的观察，后续变化追加进 `actual_changes`；
+ * 7. `allowed` **恒为 false**：没有可复核的官方首发证据来源，成功路径不实现。
+ *
+ * 配对边界：共识、首发值、日历变化、日历声明时刻一律只用**主条目**的行，
+ * 绝不跨 `item_id` 借值。
  */
 export function projectPit(
     rows: PitRow[],
     options: { indicator: string; period: string; cutoff: Date },
 ): PitProjection {
     const { indicator, period, cutoff } = options;
-    const visible = deriveObservationChain(
+
+    // 1) 可见集 + 观测顺序推导（推导范围 = 该 item 的全部可见观测，跨期）
+    const chain = deriveObservationChain(
         rows.filter((row) => row.observedAt.getTime() <= cutoff.getTime()),
     );
+
+    // 2) 推导完成后才筛目标期间；同时锁定这些行所属的 item_id
+    const targetRows = chain.filter(
+        (row) => row.indicator === indicator && row.period === period,
+    );
+    const targetItemIds = new Set(targetRows.map((row) => row.itemId));
+
     const blockers: PitBlocker[] = [];
+    const itemIds = [...targetItemIds];
+    const units = [...new Set(targetRows.map((row) => row.unit))];
 
-    const itemIds = [...new Set(visible.map((row) => row.itemId))];
-    const units = [...new Set(visible.map((row) => row.unit))];
-
-    if (visible.length === 0) {
+    if (targetRows.length === 0) {
         blockers.push('no_visible_rows');
     }
-    if (visible.some((row) => row.unit === null)) blockers.push('unit_missing');
+    if (targetRows.some((row) => row.unit === null)) blockers.push('unit_missing');
     if (units.filter((unit) => unit !== null).length > 1) blockers.push('unit_mismatch');
-    if (visible.some((row) => row.period !== period || row.indicator !== indicator)) {
-        blockers.push('period_mismatch');
+    // 同 item 只要在可见序列里出现过口径变化，就保留 blocker（跨期变化同样算）。
+    if (chain.some((row) => targetItemIds.has(row.itemId) && row.mappingDrift)) {
+        blockers.push('mapping_drift');
     }
-    if (visible.some((row) => row.mappingDrift)) blockers.push('mapping_drift');
 
-    const firstActualRow = visible.find((row) => row.actual !== null) ?? null;
-    const primaryItem = firstActualRow?.itemId ?? visible[visible.length - 1]?.itemId ?? null;
+    const firstActualRow = targetRows.find((row) => row.actual !== null) ?? null;
+    const primaryItem = firstActualRow?.itemId ?? targetRows[targetRows.length - 1]?.itemId ?? null;
     const primaryRows =
-        primaryItem === null ? [] : visible.filter((row) => row.itemId === primaryItem);
+        primaryItem === null ? [] : targetRows.filter((row) => row.itemId === primaryItem);
 
     // 共识：主条目内、观察早于该条目声明的 public_date 的最后一条 forecast。
     let consensusRow: DerivedObservation | null = null;
@@ -636,7 +694,7 @@ export function projectPit(
     if (consensusRow === null) {
         blockers.push('no_consensus_before_public_date');
         // 其他条目上有「公布前共识」而主条目没有 → 这属于跨条目，不得借用。
-        const otherItemConsensus = visible.some(
+        const otherItemConsensus = targetRows.some(
             (row) =>
                 row.itemId !== primaryItem &&
                 row.forecast !== null &&
@@ -679,7 +737,8 @@ export function projectPit(
         }
     }
 
-    const calendarChanges = visible
+    // 日历变化只取主条目：跨条目的日历变化不是同一次发布的证据。
+    const calendarChanges = primaryRows
         .filter((row) => row.publicDateChanged)
         .map((row) => ({
             item_id: row.itemId,
@@ -705,11 +764,12 @@ export function projectPit(
         period,
         cutoff: cutoff.toISOString(),
         supplier: SNAPSHOT_SUPPLIER,
-        series_key: visible[visible.length - 1]?.seriesKey ?? null,
+        series_key: targetRows[targetRows.length - 1]?.seriesKey ?? null,
         unit: units.find((unit) => unit !== null) ?? null,
-        visible_rows: visible.length,
+        // 只回目标期间的观测；跨期旧行只用于推导漂移，不进 projection
+        visible_rows: targetRows.length,
         item_ids: itemIds,
-        observations: visible.map((row) => ({
+        observations: targetRows.map((row) => ({
             item_id: row.itemId,
             observed_at: row.observedAt.toISOString(),
             public_date: row.publicDate === null ? null : row.publicDate.toISOString(),
@@ -767,39 +827,24 @@ function timestamp(value: unknown): Date {
     return value instanceof Date ? value : new Date(String(value));
 }
 
-/** 从库里按 cutoff 取可见行（只读观测原值，派生列一律在内存里算）。 */
-export async function queryExpectationPit(options: {
+interface SnapshotDbRow {
+    id: string | number;
+    item_id: string | number;
+    series_key: string;
     indicator: string;
     period: string;
-    cutoff: Date;
-}): Promise<PitProjection> {
-    const result = await pool.query<{
-        id: string | number;
-        item_id: string | number;
-        series_key: string;
-        indicator: string;
-        period: string;
-        observed_at: Date | string;
-        public_date: Date | string | null;
-        forecast_value: string | number | null;
-        actual_value: string | number | null;
-        revised_value: string | number | null;
-        previous_value: string | number | null;
-        unit: string | null;
-        source_ref: string;
-    }>(
-        `SELECT id, item_id, series_key, indicator, period, observed_at,
-                public_date, forecast_value, actual_value, revised_value, previous_value,
-                unit, source_ref
-           FROM macro_expectation_snapshots
-          WHERE indicator = $1
-            AND period = $2
-            AND observed_at <= $3
-          ORDER BY observed_at ASC, id ASC`,
-        [options.indicator, options.period, options.cutoff.toISOString()],
-    );
+    observed_at: Date | string;
+    public_date: Date | string | null;
+    forecast_value: string | number | null;
+    actual_value: string | number | null;
+    revised_value: string | number | null;
+    previous_value: string | number | null;
+    unit: string | null;
+    source_ref: string;
+}
 
-    const rows: PitRow[] = result.rows.map((row) => ({
+function toPitRow(row: SnapshotDbRow): PitRow {
+    return {
         id: Number(row.id),
         itemId: Number(row.item_id),
         seriesKey: row.series_key,
@@ -813,7 +858,58 @@ export async function queryExpectationPit(options: {
         previous: numeric(row.previous_value),
         unit: row.unit,
         sourceRef: row.source_ref,
-    }));
+    };
+}
 
-    return projectPit(rows, options);
+/**
+ * 从库里按 cutoff 取可见行（只读观测原值，派生列一律在内存里算）。
+ *
+ * **两段查询**，不能合并成一条 `WHERE indicator=? AND period=?`：
+ * 同一条目的统计期一旦变化（2026-11 → 2026-12），先按 period 过滤会把旧期观测
+ * 提前丢掉，于是「口径变化」这件事在新期上完全不可见（`mapping_drift` 永远不触发）。
+ *
+ * 1. 先在 cutoff 内定位「目标 indicator + 目标 period」的 item_id；
+ * 2. 再取这些 item_id 在同一 supplier 下、cutoff 内的**全部**可见观测（不限期）；
+ * 3. 交给 `projectPit`：先推导完整序列的漂移，再筛目标期间投影。
+ *
+ * 两条查询都带 `observed_at <= cutoff`，因此不会用 cutoff 之后的观测推导早期截面。
+ */
+export async function queryExpectationPit(options: {
+    indicator: string;
+    period: string;
+    cutoff: Date;
+}): Promise<PitProjection> {
+    const cutoffIso = options.cutoff.toISOString();
+
+    const itemsResult = await pool.query<{ item_id: string | number }>(
+        `SELECT DISTINCT item_id
+           FROM macro_expectation_snapshots
+          WHERE supplier = $1
+            AND indicator = $2
+            AND period = $3
+            AND observed_at <= $4
+          ORDER BY item_id ASC`,
+        [SNAPSHOT_SUPPLIER, options.indicator, options.period, cutoffIso],
+    );
+
+    const itemIds = itemsResult.rows
+        .map((row) => Number(row.item_id))
+        .filter((itemId) => Number.isFinite(itemId));
+    if (itemIds.length === 0) {
+        return projectPit([], options);
+    }
+
+    const rowsResult = await pool.query<SnapshotDbRow>(
+        `SELECT id, item_id, series_key, indicator, period, observed_at,
+                public_date, forecast_value, actual_value, revised_value, previous_value,
+                unit, source_ref
+           FROM macro_expectation_snapshots
+          WHERE supplier = $1
+            AND item_id = ANY($2::bigint[])
+            AND observed_at <= $3
+          ORDER BY observed_at ASC, id ASC`,
+        [SNAPSHOT_SUPPLIER, itemIds, cutoffIso],
+    );
+
+    return projectPit(rowsResult.rows.map(toPitRow), options);
 }
