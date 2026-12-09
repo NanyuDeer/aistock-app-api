@@ -110,9 +110,21 @@ const COUNTRY_PREFIX: Record<string, string> = {
     日本: 'JP',
 };
 
-function toNumber(value: unknown): number | null {
-    if (value === null || value === undefined || value === '') return null;
-    const parsed = Number(String(value).replace(/,/g, ''));
+/**
+ * 数值解析：**区分「缺失」与「真的等于零」**。
+ *
+ * 上游把没有值写成空串；也有人会写纯空白或纯逗号（千分位残留）。
+ * 这些一律按缺失（null）处理——`Number('')` 与 `Number('  ')` 都等于 0，
+ * 直接转会把「没有预期」变成「预期就是 0」，预期差随之全错。
+ * 合法的 0 与 "0" 必须保留为 0。
+ */
+export function toNumber(value: unknown): number | null {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    if (text === '') return null;
+    const cleaned = text.replace(/,/g, '').trim();
+    if (cleaned === '') return null;
+    const parsed = Number(cleaned);
     return Number.isFinite(parsed) ? parsed : null;
 }
 

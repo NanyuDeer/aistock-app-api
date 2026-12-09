@@ -1,10 +1,10 @@
 /**
- * V1-M1 宏观预期追加式台账 —— 行构造、漂移、PIT 投影单测。
+ * V1-M1 宏观预期追加式台账 —— 行构造、读时漂移推导、PIT 投影、请求参数校验。
  * 运行：node --import tsx --test src/modules/causal/__tests__/macroSnapshotService.spec.ts
  *
- * 单测边界：`saveSnapshots` 用**内存假表**模拟唯一约束（不连 PG），验证的是
- * 「同 batch 幂等 / 同小时不同 batch 两行」的代码路径与 SQL 契约；
- * PG 自身的 `ON CONFLICT DO NOTHING` 语义由真库承担，不在本文件覆盖。
+ * 单测边界：`saveSnapshots` / `queryExpectationPit` 用**内存假表**模拟唯一约束与
+ * `WHERE observed_at <= $3 ORDER BY observed_at, id` 的查询语义（不连 PG）。
+ * 验的是本模块的代码路径与 SQL 契约；PG 自身的 `ON CONFLICT DO NOTHING` 由真库承担。
  */
 
 import assert from 'node:assert/strict';
@@ -13,20 +13,23 @@ import { after, describe, it } from 'node:test';
 import pool from '../../../core/db';
 import {
     buildSnapshotRows,
-    computeDrift,
+    deriveObservationChain,
+    isValidPeriod,
     normalizeUnit,
+    parseIsoInstant,
     projectPit,
+    queryExpectationPit,
     resolvePeriod,
     saveSnapshots,
     type PitRow,
     type SnapshotRow,
-    type VerifiedRelease,
 } from '../macroSnapshotService';
-import type { RawCalendarItem } from '../macroExpectationService';
+import { toNumber, type RawCalendarItem } from '../macroExpectationService';
 
 /** 2026-12-09 09:30 +08:00 —— 11月CPI 供应商日历时刻 */
 const PUBLIC_DATE_TS = 1796779800;
-
+/** 2026-12-09 10:30 +08:00 —— 上游把日历校准晚了 1 小时 */
+const PUBLIC_DATE_LATER_TS = PUBLIC_DATE_TS + 3600;
 /** 12月CPI 的日历时刻：2027-01-09 09:30 +08:00 */
 const JAN_PUBLIC_DATE_TS = Math.floor(Date.UTC(2027, 0, 9, 1, 30) / 1000);
 
@@ -53,9 +56,83 @@ const REAL_CPI_ITEM: RawCalendarItem = {
     deleted_at: 0,
 };
 
+// ---- 请求参数校验 ----
+
+describe('parseIsoInstant', () => {
+    it('接受 Z 与明确偏移', () => {
+        assert.equal(
+            parseIsoInstant('2026-12-09T21:02:00Z')?.toISOString(),
+            '2026-12-09T21:02:00.000Z',
+        );
+        assert.equal(
+            parseIsoInstant('2026-12-09T21:02:00+08:00')?.toISOString(),
+            '2026-12-09T13:02:00.000Z',
+        );
+        assert.equal(
+            parseIsoInstant('2026-12-09T21:02Z')?.toISOString(),
+            '2026-12-09T21:02:00.000Z',
+        );
+    });
+
+    it('拒收无时区 / 纯日期 / 不存在的日历日 / 越界时分', () => {
+        for (const bad of [
+            '2026-12-09T21:02:00', // 无时区
+            '2026-12-09', // 纯日期
+            '2026-02-30T00:00:00Z', // 不存在的日历日
+            '2026-13-01T00:00:00Z', // 13 月
+            '2026-12-09T24:00:00Z', // 24 点
+            '2026-12-09T21:60:00Z', // 60 分
+            'not-a-time',
+            '',
+        ]) {
+            assert.equal(parseIsoInstant(bad), null, `应拒收 ${bad}`);
+        }
+    });
+
+    it('闰年 2 月 29 日接受，平年拒绝', () => {
+        assert.ok(parseIsoInstant('2028-02-29T00:00:00Z'));
+        assert.equal(parseIsoInstant('2026-02-29T00:00:00Z'), null);
+    });
+});
+
+describe('isValidPeriod', () => {
+    it('只接受合法 YYYY-MM', () => {
+        assert.equal(isValidPeriod('2026-11'), true);
+        assert.equal(isValidPeriod('2026-13'), false);
+        assert.equal(isValidPeriod('2026-00'), false);
+        assert.equal(isValidPeriod('2026-1'), false);
+        assert.equal(isValidPeriod('2026-11-01'), false);
+    });
+});
+
+// ---- 数值解析：缺失 vs 零 ----
+
+describe('toNumber', () => {
+    it('空串 / 纯空白 / 纯逗号按缺失处理', () => {
+        for (const value of ['', '   ', ',', ' , ', null, undefined]) {
+            assert.equal(toNumber(value), null, `应视为缺失：${JSON.stringify(value)}`);
+        }
+    });
+
+    it('合法的 0 与 "0" 保留为 0', () => {
+        assert.equal(toNumber(0), 0);
+        assert.equal(toNumber('0'), 0);
+        assert.equal(toNumber('0.0'), 0);
+        assert.equal(toNumber(' 0 '), 0);
+    });
+
+    it('千分位与负数照常解析', () => {
+        assert.equal(toNumber('1,234.5'), 1234.5);
+        assert.equal(toNumber('-0.7'), -0.7);
+    });
+});
+
 describe('resolvePeriod', () => {
     it('优先用 observation_date（统计期首日）', () => {
-        assert.equal(resolvePeriod(REAL_CPI_ITEM, shanghai('2026-12-09T20:47:00+08:00')), '2026-11');
+        assert.equal(
+            resolvePeriod(REAL_CPI_ITEM, shanghai('2026-12-09T20:47:00+08:00')),
+            '2026-11',
+        );
     });
 
     it('反例：1 月抓上一年 12 月 CPI，标题月份大于公布月份 → 回退一年', () => {
@@ -65,7 +142,6 @@ describe('resolvePeriod', () => {
             title: '12月CPI同比',
             public_date: JAN_PUBLIC_DATE_TS,
         };
-        // 旧口径（year = 抓取年）会得到 2027-12，与本年 12 月串期。
         assert.equal(resolvePeriod(item, shanghai('2027-01-09T09:35:00+08:00')), '2026-12');
     });
 
@@ -79,17 +155,12 @@ describe('resolvePeriod', () => {
         assert.equal(resolvePeriod(item, shanghai('2027-01-09T09:35:00+08:00')), '2026-12');
     });
 
-    it('同年不跨年时按公布年归期', () => {
+    it('标题无月份且无 observation_date → null', () => {
         const item: RawCalendarItem = {
             ...REAL_CPI_ITEM,
             observation_date: undefined,
-            title: '11月CPI同比',
+            title: 'CPI同比',
         };
-        assert.equal(resolvePeriod(item, shanghai('2026-12-09T20:47:00+08:00')), '2026-11');
-    });
-
-    it('标题无月份且无 observation_date → null', () => {
-        const item: RawCalendarItem = { ...REAL_CPI_ITEM, observation_date: undefined, title: 'CPI同比' };
         assert.equal(resolvePeriod(item, new Date()), null);
     });
 });
@@ -113,23 +184,47 @@ describe('buildSnapshotRows', () => {
         assert.equal(row.publicDate?.toISOString(), '2026-12-09T01:30:00.000Z');
         assert.equal(row.observedAt.getTime(), OBSERVED.getTime());
         assert.equal(row.sourceRef, 'wscn:macrodatas:1599940');
-        // raw 保留上游全部字段（不是裁剪后的结构）
         const raw = JSON.parse(row.raw) as Record<string, unknown>;
         assert.equal(raw.wscn_ticker, 'CN111275');
-        assert.equal(raw.calendar_key, undefined); // 该条目本就没有
         assert.equal(raw.calendar_type, 'FD');
         assert.equal(raw.deleted_at, 0);
     });
 
-    it('空单位/空 revised 落 null，不变成 0', () => {
+    it('空单位 / 空 revised / 纯空白数值落 null，不变成 0', () => {
         const { rows } = buildSnapshotRows(
-            [{ ...REAL_CPI_ITEM, unit: '', revised: '' }],
+            [{ ...REAL_CPI_ITEM, unit: '', revised: '', forecast: '   ' }],
             OBSERVED,
             'batch-1',
         );
         assert.equal(rows[0].unit, null);
         assert.equal(rows[0].revised, null);
+        assert.equal(rows[0].forecast, null);
         assert.equal(normalizeUnit('  '), null);
+    });
+
+    it('actual 为 "0" 时保留 0（不当作缺失）', () => {
+        const { rows } = buildSnapshotRows([{ ...REAL_CPI_ITEM, actual: '0' }], OBSERVED, 'b');
+        assert.equal(rows[0].actual, 0);
+    });
+
+    it('observation_date 与标题统计月冲突 → 跳过并记录原因', () => {
+        const { rows, skipped } = buildSnapshotRows(
+            [{ ...REAL_CPI_ITEM, title: '12月CPI同比', observation_date: '2026-11-01' }],
+            OBSERVED,
+            'b',
+        );
+        assert.equal(rows.length, 0);
+        assert.equal(skipped[0].reason, 'observation_date_title_conflict');
+    });
+
+    it('observation_date 缺失时不因缺少交叉校验而跳过', () => {
+        const { rows } = buildSnapshotRows(
+            [{ ...REAL_CPI_ITEM, observation_date: undefined }],
+            OBSERVED,
+            'b',
+        );
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].period, '2026-11');
     });
 
     it('只留 CN_CPI_YOY：PPI/PMI 等记 not_target_indicator', () => {
@@ -149,19 +244,15 @@ describe('buildSnapshotRows', () => {
         );
     });
 
-    it('deleted_at 非 0 的条目跳过', () => {
-        const { rows, skipped } = buildSnapshotRows(
-            [{ ...REAL_CPI_ITEM, deleted_at: 1796779800 }],
+    it('deleted_at 非 0 / 缺 id / 缺 wscn_ticker 的条目跳过', () => {
+        const deleted = buildSnapshotRows(
+            [{ ...REAL_CPI_ITEM, deleted_at: PUBLIC_DATE_TS }],
             OBSERVED,
-            'batch-1',
+            'b',
         );
-        assert.equal(rows.length, 0);
-        assert.equal(skipped[0].reason, 'deleted');
-    });
+        assert.equal(deleted.skipped[0].reason, 'deleted');
 
-    it('缺 id / 缺 wscn_ticker 的条目跳过（宁可缺，不造错键）', () => {
         const noId = buildSnapshotRows([{ ...REAL_CPI_ITEM, id: undefined }], OBSERVED, 'b');
-        assert.equal(noId.rows.length, 0);
         assert.equal(noId.skipped[0].reason, 'missing_item_id');
 
         const noSeries = buildSnapshotRows(
@@ -169,7 +260,6 @@ describe('buildSnapshotRows', () => {
             OBSERVED,
             'b',
         );
-        assert.equal(noSeries.rows.length, 0);
         assert.equal(noSeries.skipped[0].reason, 'missing_series_key');
     });
 
@@ -184,71 +274,97 @@ describe('buildSnapshotRows', () => {
     });
 });
 
-function mkSnapshotRow(overrides: Partial<SnapshotRow> = {}): SnapshotRow {
-    const base = buildSnapshotRows(
-        [REAL_CPI_ITEM],
-        shanghai('2026-12-09T20:47:00+08:00'),
-        'batch-x',
-    ).rows[0];
-    return { ...base, ...overrides };
-}
-
-describe('computeDrift', () => {
-    it('无上一条观察 → 无漂移', () => {
-        const drift = computeDrift(mkSnapshotRow(), null);
-        assert.equal(drift.publicDateChanged, false);
-        assert.equal(drift.publicDateDriftSec, null);
-        assert.equal(drift.mappingDrift, false);
-    });
-
-    it('同一 item 的 public_date 变化只记日历变更', () => {
-        const row = mkSnapshotRow({ publicDate: shanghai('2026-12-09T10:30:00+08:00') });
-        const drift = computeDrift(row, {
-            indicator: 'CN_CPI_YOY',
-            period: '2026-11',
-            unit: '%',
-            publicDate: shanghai('2026-12-09T09:30:00+08:00'),
-        });
-        assert.equal(drift.publicDateChanged, true);
-        assert.equal(drift.publicDateDriftSec, 3600);
-        assert.equal(drift.mappingDrift, false);
-    });
-
-    it('同 item 的单位/统计期变化 → mapping_drift 并写明差异', () => {
-        const row = mkSnapshotRow({ unit: '亿元', period: '2026-12' });
-        const drift = computeDrift(row, {
-            indicator: 'CN_CPI_YOY',
-            period: '2026-11',
-            unit: '%',
-            publicDate: null,
-        });
-        assert.equal(drift.mappingDrift, true);
-        assert.match(drift.mappingDriftDetail ?? '', /period 2026-11 → 2026-12/);
-        assert.match(drift.mappingDriftDetail ?? '', /unit % → 亿元/);
-    });
-});
+// ---- 读时漂移推导 ----
 
 function mkPitRow(overrides: Partial<PitRow> = {}): PitRow {
     return {
+        id: 1,
         itemId: 1599940,
         seriesKey: 'CN111275',
         indicator: 'CN_CPI_YOY',
         period: '2026-11',
         observedAt: shanghai('2026-12-09T20:47:00+08:00'),
         publicDate: shanghai('2026-12-09T09:30:00+08:00'),
-        previousPublicDate: null,
-        publicDateChanged: false,
-        publicDateDriftSec: null,
         forecast: 0.6,
         actual: 0.6,
         revised: null,
         previous: 0.7,
         unit: '%',
-        mappingDrift: false,
         sourceRef: 'wscn:macrodatas:1599940',
         ...overrides,
     };
 }
+
+describe('deriveObservationChain', () => {
+    it('按 observed_at 升序、同刻按 id 升序推导 previous_public_date', () => {
+        const later = mkPitRow({
+            id: 2,
+            observedAt: shanghai('2026-12-09T20:47:00+08:00'),
+            publicDate: shanghai('2026-12-09T10:30:00+08:00'),
+        });
+        const earlier = mkPitRow({
+            id: 1,
+            observedAt: shanghai('2026-12-09T09:35:00+08:00'),
+            publicDate: shanghai('2026-12-09T09:30:00+08:00'),
+        });
+        // 故意把「较晚」的放在数组前面：验证排序生效，而非入参顺序
+        const chain = deriveObservationChain([later, earlier]);
+        assert.deepEqual(
+            chain.map((row) => row.observedAt.toISOString()),
+            ['2026-12-09T01:35:00.000Z', '2026-12-09T12:47:00.000Z'],
+        );
+        assert.equal(chain[0].previousPublicDate, null);
+        assert.equal(chain[0].publicDateChanged, false);
+        assert.equal(chain[1].previousPublicDate?.toISOString(), '2026-12-09T01:30:00.000Z');
+        assert.equal(chain[1].publicDateChanged, true);
+        assert.equal(chain[1].publicDateDriftSec, 3600);
+    });
+
+    it('observed_at 相同的两行按 id 稳定排序', () => {
+        const sameA = mkPitRow({ id: 7, observedAt: shanghai('2026-12-09T20:47:00+08:00') });
+        const sameB = mkPitRow({
+            id: 9,
+            observedAt: shanghai('2026-12-09T20:47:00+08:00'),
+            publicDate: shanghai('2026-12-09T10:30:00+08:00'),
+        });
+        const chain = deriveObservationChain([sameB, sameA]);
+        assert.deepEqual(
+            chain.map((row) => row.id),
+            [7, 9],
+        );
+        assert.equal(chain[1].publicDateChanged, true);
+    });
+
+    it('不跨 item 比较：另一条目的日历值不影响本条', () => {
+        const other = mkPitRow({
+            id: 1,
+            itemId: 1001,
+            observedAt: shanghai('2026-12-09T09:00:00+08:00'),
+            publicDate: shanghai('2026-12-09T08:00:00+08:00'),
+        });
+        const mine = mkPitRow({ id: 2, itemId: 1002 });
+        const chain = deriveObservationChain([other, mine]);
+        assert.equal(chain[1].previousPublicDate, null);
+        assert.equal(chain[1].publicDateChanged, false);
+    });
+
+    it('同 item 指标口径变化 → mapping_drift 并写明差异', () => {
+        const first = mkPitRow({ id: 1, unit: '%', period: '2026-11' });
+        const second = mkPitRow({
+            id: 2,
+            observedAt: shanghai('2026-12-09T21:00:00+08:00'),
+            unit: '亿元',
+            period: '2026-12',
+        });
+        const chain = deriveObservationChain([first, second]);
+        assert.equal(chain[0].mappingDrift, false);
+        assert.equal(chain[1].mappingDrift, true);
+        assert.match(chain[1].mappingDriftDetail ?? '', /period 2026-11 → 2026-12/);
+        assert.match(chain[1].mappingDriftDetail ?? '', /unit % → 亿元/);
+    });
+});
+
+// ---- PIT 投影 ----
 
 const PIT = { indicator: 'CN_CPI_YOY', period: '2026-11' };
 
@@ -270,6 +386,7 @@ describe('projectPit — 台账读数', () => {
         });
         assert.equal(beforeRelease.visible_rows, 0);
         assert.equal(beforeRelease.first_observed_actual, null);
+        assert.deepEqual(beforeRelease.calendar.changes, []);
     });
 
     it('真实 11月CPI（20:47 才看到 09:30 的发布）→ post_hoc 且 Q3 不可能成立', () => {
@@ -285,7 +402,6 @@ describe('projectPit — 台账读数', () => {
             item_id: 1599940,
             source_ref: 'wscn:macrodatas:1599940',
         });
-        // 观察时刻晚于供应商日历时刻 → 不能当「公布前共识」
         assert.equal(result.consensus, null);
         assert.ok(result.projection.blockers.includes('no_consensus_before_public_date'));
         assert.ok(result.projection.blockers.includes('actual_release_time_unproven'));
@@ -295,10 +411,11 @@ describe('projectPit — 台账读数', () => {
 
     it('发布前抓到共识 → consensus 有值；发布后加一条 → 两个 cutoff 各看到不同截面', () => {
         const pre = mkPitRow({
+            id: 1,
             observedAt: shanghai('2026-12-09T09:00:00+08:00'),
             actual: null,
         });
-        const post = mkPitRow({ observedAt: shanghai('2026-12-09T09:35:00+08:00') });
+        const post = mkPitRow({ id: 2, observedAt: shanghai('2026-12-09T09:35:00+08:00') });
 
         const atPre = projectPit([pre, post], {
             ...PIT,
@@ -321,8 +438,12 @@ describe('projectPit — 台账读数', () => {
     });
 
     it('同一小时内两次成功获取 → 两行都在（不覆盖）', () => {
-        const first = mkPitRow({ observedAt: shanghai('2026-12-09T20:05:00+08:00'), actual: null });
-        const second = mkPitRow({ observedAt: shanghai('2026-12-09T20:47:00+08:00') });
+        const first = mkPitRow({
+            id: 1,
+            observedAt: shanghai('2026-12-09T20:05:00+08:00'),
+            actual: null,
+        });
+        const second = mkPitRow({ id: 2, observedAt: shanghai('2026-12-09T20:47:00+08:00') });
         const result = projectPit([first, second], {
             ...PIT,
             cutoff: shanghai('2026-12-09T21:00:00+08:00'),
@@ -349,8 +470,12 @@ describe('projectPit — 台账读数', () => {
 
     it('后续 actual 变化追加为一条变化记录，首发观察不变', () => {
         const rows = [
-            mkPitRow({ observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
-            mkPitRow({ observedAt: shanghai('2026-12-20T10:00:00+08:00'), actual: 0.5 }),
+            mkPitRow({ id: 1, observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
+            mkPitRow({
+                id: 2,
+                observedAt: shanghai('2026-12-20T10:00:00+08:00'),
+                actual: 0.5,
+            }),
         ];
         const result = projectPit(rows, { ...PIT, cutoff: shanghai('2026-12-21T00:00:00+08:00') });
         assert.equal(result.first_observed_actual?.value, 0.6);
@@ -367,8 +492,8 @@ describe('projectPit — 台账读数', () => {
 
     it('revised 由空转非空 → 追加一条 revised 变化记录', () => {
         const rows = [
-            mkPitRow({ observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
-            mkPitRow({ observedAt: shanghai('2027-01-10T10:00:00+08:00'), revised: 0.55 }),
+            mkPitRow({ id: 1, observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
+            mkPitRow({ id: 2, observedAt: shanghai('2027-01-10T10:00:00+08:00'), revised: 0.55 }),
         ];
         const result = projectPit(rows, { ...PIT, cutoff: shanghai('2027-01-11T00:00:00+08:00') });
         assert.equal(result.actual_changes.length, 1);
@@ -379,35 +504,35 @@ describe('projectPit — 台账读数', () => {
 
     it('日历漂移只进 calendar.changes，release_proof 不因此变成已证', () => {
         const rows = [
-            mkPitRow({ observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
+            mkPitRow({ id: 1, observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
             mkPitRow({
+                id: 2,
                 observedAt: shanghai('2026-12-09T10:40:00+08:00'),
                 publicDate: shanghai('2026-12-09T10:30:00+08:00'),
-                previousPublicDate: shanghai('2026-12-09T09:30:00+08:00'),
-                publicDateChanged: true,
-                publicDateDriftSec: 3600,
             }),
         ];
         const result = projectPit(rows, { ...PIT, cutoff: shanghai('2026-12-09T23:00:00+08:00') });
         assert.equal(result.calendar.changes.length, 1);
         assert.equal(result.calendar.changes[0].drift_sec, 3600);
-        assert.equal(result.release_proof.actual_release_time_proven, false);
-        assert.equal(result.release_proof.first_value_proven, false);
+        assert.deepEqual(result.release_proof, {
+            actual_release_time: null,
+            first_published_value: null,
+            proof_source: null,
+            actual_release_time_proven: false,
+            first_value_proven: false,
+        });
         assert.equal(result.projection.allowed, false);
-        assert.ok(result.projection.blockers.includes('actual_release_time_unproven'));
     });
 
     it('反例：共识在条目 A、实际值在条目 B → 不跨条目配对', () => {
         const rows = [
             mkPitRow({
+                id: 1,
                 itemId: 1001,
                 observedAt: shanghai('2026-12-09T09:00:00+08:00'),
                 actual: null,
             }),
-            mkPitRow({
-                itemId: 1002,
-                observedAt: shanghai('2026-12-09T09:35:00+08:00'),
-            }),
+            mkPitRow({ id: 2, itemId: 1002, observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
         ];
         const result = projectPit(rows, { ...PIT, cutoff: shanghai('2026-12-09T23:00:00+08:00') });
         assert.equal(result.consensus, null);
@@ -417,7 +542,6 @@ describe('projectPit — 台账读数', () => {
     });
 
     it('单位缺失 / 单位不一致 / 统计期不一致 / 映射漂移各自成 blocker', () => {
-        const base = mkPitRow();
         const missing = projectPit([mkPitRow({ unit: null })], {
             ...PIT,
             cutoff: shanghai('2026-12-10T00:00:00+08:00'),
@@ -425,7 +549,14 @@ describe('projectPit — 台账读数', () => {
         assert.ok(missing.projection.blockers.includes('unit_missing'));
 
         const mismatch = projectPit(
-            [base, mkPitRow({ observedAt: shanghai('2026-12-09T21:00:00+08:00'), unit: '亿元' })],
+            [
+                mkPitRow({ id: 1 }),
+                mkPitRow({
+                    id: 2,
+                    observedAt: shanghai('2026-12-09T21:00:00+08:00'),
+                    unit: '亿元',
+                }),
+            ],
             { ...PIT, cutoff: shanghai('2026-12-10T00:00:00+08:00') },
         );
         assert.ok(mismatch.projection.blockers.includes('unit_mismatch'));
@@ -436,33 +567,33 @@ describe('projectPit — 台账读数', () => {
         });
         assert.ok(periodMismatch.projection.blockers.includes('period_mismatch'));
 
-        const drift = projectPit([mkPitRow({ mappingDrift: true })], {
-            ...PIT,
-            cutoff: shanghai('2026-12-10T00:00:00+08:00'),
-        });
+        const drift = projectPit(
+            [
+                mkPitRow({ id: 1 }),
+                mkPitRow({
+                    id: 2,
+                    observedAt: shanghai('2026-12-09T21:00:00+08:00'),
+                    period: '2026-12',
+                }),
+            ],
+            { ...PIT, cutoff: shanghai('2026-12-10T00:00:00+08:00') },
+        );
         assert.ok(drift.projection.blockers.includes('mapping_drift'));
     });
 
-    it('可复核来源同时证明公布时刻与首发值 → 才 allowed（本批不接该来源）', () => {
+    it('即使共识与实际值齐备、单位一致，allowed 也恒为 false（本批无官方首发来源）', () => {
         const rows = [
-            mkPitRow({ observedAt: shanghai('2026-12-09T09:00:00+08:00'), actual: null }),
-            mkPitRow({ observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
+            mkPitRow({ id: 1, observedAt: shanghai('2026-12-09T09:00:00+08:00'), actual: null }),
+            mkPitRow({ id: 2, observedAt: shanghai('2026-12-09T09:35:00+08:00') }),
         ];
-        const verified: VerifiedRelease = {
-            source: 'nbs.gov.cn/release/2026-11-cpi',
-            actualReleaseTime: shanghai('2026-12-09T09:30:00+08:00'),
-            firstPublishedValue: 0.6,
-        };
-        const result = projectPit(rows, {
-            ...PIT,
-            cutoff: shanghai('2026-12-09T23:00:00+08:00'),
-            verifiedRelease: verified,
-        });
-        assert.deepEqual(result.projection.blockers, []);
-        assert.equal(result.projection.allowed, true);
-        assert.equal(result.release_proof.proof_source, verified.source);
-        assert.equal(result.release_proof.actual_release_time, '2026-12-09T01:30:00.000Z');
-        assert.equal(result.release_proof.first_value_proven, true);
+        const result = projectPit(rows, { ...PIT, cutoff: shanghai('2026-12-09T23:00:00+08:00') });
+        assert.ok(result.consensus);
+        assert.ok(result.first_observed_actual);
+        assert.equal(result.projection.allowed, false);
+        assert.deepEqual(result.projection.blockers, [
+            'actual_release_time_unproven',
+            'first_actual_unverified',
+        ]);
     });
 
     it('无可见行时 blockers 不重复且返回空 item_ids', () => {
@@ -478,99 +609,245 @@ describe('projectPit — 台账读数', () => {
     });
 });
 
-// ---- 写入幂等：内存假表模拟唯一约束 ----
+// ---- 保存 + 查询：历史前视回归（内存假表） ----
 
-interface FakeRecord {
-    key: string;
-    values: unknown[];
+interface FakeSnapshot {
+    id: number;
+    batchId: string;
+    supplier: string;
+    itemId: number;
+    observedAt: string;
+    indicator: string;
+    period: string;
+    seriesKey: string;
+    publicDate: string | null;
+    forecast: number | null;
+    actual: number | null;
+    revised: number | null;
+    previous: number | null;
+    unit: string | null;
+    sourceRef: string;
 }
 
-function installFakeTable(): { records: FakeRecord[]; restore: () => void } {
-    const records: FakeRecord[] = [];
+interface FakeTable {
+    inserts: string[];
+    snapshots: FakeSnapshot[];
+    restore: () => void;
+}
+
+function installFakeTable(): FakeTable {
+    const snapshots: FakeSnapshot[] = [];
+    const inserts: string[] = [];
+    let sequence = 0;
+
     /* eslint-disable @typescript-eslint/no-explicit-any */
     const original = (pool as any).query.bind(pool);
     (pool as any).query = (sql: string, params: unknown[] = []) => {
         if (sql.includes('INSERT INTO macro_expectation_snapshots')) {
-            const key = `${String(params[0])}|${String(params[1])}|${String(params[3])}`;
-            if (records.some((record) => record.key === key)) {
-                return Promise.resolve({ rows: [], rowCount: 0 });
-            }
-            records.push({ key, values: params });
+            inserts.push(sql);
+            const [batchId, supplier, seriesKey, itemId, observedAt, indicator, period] = params;
+            const duplicate = snapshots.some(
+                (row) =>
+                    row.batchId === batchId &&
+                    row.supplier === supplier &&
+                    row.itemId === Number(itemId),
+            );
+            if (duplicate) return Promise.resolve({ rows: [], rowCount: 0 });
+            sequence += 1;
+            snapshots.push({
+                id: sequence,
+                batchId: String(batchId),
+                supplier: String(supplier),
+                itemId: Number(itemId),
+                observedAt: String(observedAt),
+                indicator: String(indicator),
+                period: String(period),
+                seriesKey: String(seriesKey),
+                publicDate: (params[15] as string | null) ?? null,
+                forecast: params[11] as number | null,
+                actual: params[12] as number | null,
+                revised: params[13] as number | null,
+                previous: params[10] as number | null,
+                unit: (params[9] as string | null) ?? null,
+                sourceRef: String(params[18]),
+            });
             return Promise.resolve({ rows: [], rowCount: 1 });
         }
         if (sql.includes('FROM macro_expectation_snapshots')) {
-            const itemId = String(params[1]);
-            const previous = [...records]
-                .reverse()
-                .find((record) => String(record.values[3]) === itemId);
-            if (!previous) return Promise.resolve({ rows: [] });
-            return Promise.resolve({
-                rows: [
-                    {
-                        indicator: previous.values[5],
-                        period: previous.values[6],
-                        unit: previous.values[9],
-                        public_date: previous.values[15],
-                    },
-                ],
-            });
+            const [indicator, period, cutoff] = params;
+            const limit = new Date(String(cutoff)).getTime();
+            const visible = snapshots
+                .filter(
+                    (row) =>
+                        row.indicator === indicator &&
+                        row.period === period &&
+                        new Date(row.observedAt).getTime() <= limit,
+                )
+                .sort((left, right) => {
+                    const delta =
+                        new Date(left.observedAt).getTime() - new Date(right.observedAt).getTime();
+                    return delta !== 0 ? delta : left.id - right.id;
+                })
+                .map((row) => ({
+                    id: String(row.id),
+                    item_id: String(row.itemId),
+                    series_key: row.seriesKey,
+                    indicator: row.indicator,
+                    period: row.period,
+                    observed_at: row.observedAt,
+                    public_date: row.publicDate,
+                    forecast_value: row.forecast,
+                    actual_value: row.actual,
+                    revised_value: row.revised,
+                    previous_value: row.previous,
+                    unit: row.unit,
+                    source_ref: row.sourceRef,
+                }));
+            return Promise.resolve({ rows: visible });
         }
         return Promise.resolve({ rows: [], rowCount: 0 });
     };
+    /* eslint-enable @typescript-eslint/no-explicit-any */
+
     return {
-        records,
+        inserts,
+        snapshots,
         restore: () => {
             (pool as any).query = original;
         },
     };
-    /* eslint-enable @typescript-eslint/no-explicit-any */
 }
 
-describe('saveSnapshots — 同批幂等 / 同小时两条', () => {
-    it('同一 batch 重试保存 → 0 新增；不同 batch 同小时 → 两行', async () => {
+function batch(publicDateTs: number, observedIso: string, batchId: string): SnapshotRow[] {
+    return buildSnapshotRows(
+        [{ ...REAL_CPI_ITEM, public_date: publicDateTs }],
+        shanghai(observedIso),
+        batchId,
+    ).rows;
+}
+
+describe('saveSnapshots + queryExpectationPit — 历史前视回归', () => {
+    it('先保存较晚批次、再保存较早批次：早截面看不到后来才观察到的日历值', async () => {
         const fake = installFakeTable();
         try {
-            const observedAt = shanghai('2026-12-09T20:47:00+08:00');
-            const batchA = buildSnapshotRows([REAL_CPI_ITEM], observedAt, 'batch-A').rows;
-            assert.equal(await saveSnapshots(batchA), 1);
-            // 同一份响应重试保存：复用 batch_id → 幂等
-            assert.equal(await saveSnapshots(batchA), 0);
+            // 故意逆序保存：先 20:47（日历已校准到 10:30），再补 09:35（原始 09:30）
+            assert.equal(
+                await saveSnapshots(
+                    batch(PUBLIC_DATE_LATER_TS, '2026-12-09T20:47:00+08:00', 'batch-late'),
+                ),
+                1,
+            );
+            assert.equal(
+                await saveSnapshots(
+                    batch(PUBLIC_DATE_TS, '2026-12-09T09:35:00+08:00', 'batch-early'),
+                ),
+                1,
+            );
 
-            // 同一小时内重新成功获取的响应 = 另一条观测
-            const batchB = buildSnapshotRows(
-                [{ ...REAL_CPI_ITEM, actual: '' }],
-                shanghai('2026-12-09T20:05:00+08:00'),
-                'batch-B',
-            ).rows;
-            assert.equal(await saveSnapshots(batchB), 1);
-            assert.equal(fake.records.length, 2);
+            const early = await queryExpectationPit({
+                ...PIT,
+                cutoff: shanghai('2026-12-09T09:40:00+08:00'),
+            });
+            assert.equal(early.visible_rows, 1);
+            assert.equal(early.observations[0].public_date, '2026-12-09T01:30:00.000Z');
+            assert.equal(early.observations[0].previous_public_date, null);
+            assert.equal(early.observations[0].public_date_changed, false);
+            assert.equal(early.observations[0].public_date_drift_sec, null);
+            assert.deepEqual(early.calendar.changes, []);
+            assert.equal(early.calendar.declared_public_date, '2026-12-09T01:30:00.000Z');
+
+            const late = await queryExpectationPit({
+                ...PIT,
+                cutoff: shanghai('2026-12-09T21:02:00+08:00'),
+            });
+            assert.equal(late.visible_rows, 2);
+            // 观测顺序：09:35 在前、20:47 在后（与保存顺序无关）
+            assert.deepEqual(
+                late.observations.map((row) => row.observed_at),
+                ['2026-12-09T01:35:00.000Z', '2026-12-09T12:47:00.000Z'],
+            );
+            assert.equal(late.observations[1].previous_public_date, '2026-12-09T01:30:00.000Z');
+            assert.equal(late.observations[1].public_date, '2026-12-09T02:30:00.000Z');
+            assert.equal(late.observations[1].public_date_changed, true);
+            assert.equal(late.observations[1].public_date_drift_sec, 3600);
+            assert.equal(late.calendar.changes.length, 1);
+            assert.equal(late.calendar.changes[0].drift_sec, 3600);
+            // 漂移不晋级：仍然不可投影
+            assert.equal(late.projection.allowed, false);
         } finally {
             fake.restore();
         }
     });
 
-    it('写入 SQL 使用 ON CONFLICT DO NOTHING（无 UPDATE）', async () => {
-        const captured: string[] = [];
-        /* eslint-disable @typescript-eslint/no-explicit-any */
-        const original = (pool as any).query.bind(pool);
-        (pool as any).query = (sql: string) => {
-            captured.push(sql);
-            return Promise.resolve({ rows: [], rowCount: 1 });
-        };
+    it('同一 batch 幂等：重试保存 0 新增，不同 batch 的原始观测均可追溯', async () => {
+        const fake = installFakeTable();
         try {
-            await saveSnapshots(buildSnapshotRows([REAL_CPI_ITEM], new Date(), 'batch-SQL').rows);
+            const rows = batch(PUBLIC_DATE_TS, '2026-12-09T20:47:00+08:00', 'batch-A');
+            assert.equal(await saveSnapshots(rows), 1);
+            assert.equal(await saveSnapshots(rows), 0); // 同一份响应重试：复用 batch_id
+
+            const again = batch(PUBLIC_DATE_LATER_TS, '2026-12-09T20:52:00+08:00', 'batch-B');
+            assert.equal(await saveSnapshots(again), 1); // 同小时的新响应 = 另一条观测
+            assert.equal(fake.snapshots.length, 2);
+            assert.deepEqual(
+                fake.snapshots.map((row) => row.batchId),
+                ['batch-A', 'batch-B'],
+            );
+            // 两条原始观测各自保留 public_date，未互相覆盖
+            assert.deepEqual(
+                fake.snapshots.map((row) => row.publicDate),
+                ['2026-12-09T01:30:00.000Z', '2026-12-09T02:30:00.000Z'],
+            );
         } finally {
-            (pool as any).query = original;
+            fake.restore();
         }
-        /* eslint-enable @typescript-eslint/no-explicit-any */
-        const insert = captured.find((sql) => sql.includes('INSERT INTO macro_expectation_snapshots'));
+    });
+
+    it('同一 observed_at 的两行按 id 稳定排序并逐条推导', async () => {
+        const fake = installFakeTable();
+        try {
+            await saveSnapshots(batch(PUBLIC_DATE_TS, '2026-12-09T20:47:00+08:00', 'batch-1'));
+            await saveSnapshots(
+                batch(PUBLIC_DATE_LATER_TS, '2026-12-09T20:47:00+08:00', 'batch-2'),
+            );
+
+            const result = await queryExpectationPit({
+                ...PIT,
+                cutoff: shanghai('2026-12-09T20:47:00+08:00'),
+            });
+            assert.equal(result.visible_rows, 2);
+            assert.deepEqual(
+                result.observations.map((row) => row.public_date),
+                ['2026-12-09T01:30:00.000Z', '2026-12-09T02:30:00.000Z'],
+            );
+            assert.equal(result.observations[0].public_date_changed, false);
+            assert.equal(result.observations[1].public_date_changed, true);
+        } finally {
+            fake.restore();
+        }
+    });
+});
+
+describe('saveSnapshots — SQL 契约', () => {
+    it('只插观测原值：ON CONFLICT DO NOTHING，且不写派生列', async () => {
+        const fake = installFakeTable();
+        try {
+            await saveSnapshots(batch(PUBLIC_DATE_TS, '2026-12-09T20:47:00+08:00', 'batch-SQL'));
+        } finally {
+            fake.restore();
+        }
+        const insert = String(fake.inserts[0] ?? '');
         assert.ok(insert, '应执行 INSERT');
-        assert.match(insert ?? '', /ON CONFLICT \(batch_id, supplier, item_id\) DO NOTHING/);
-        assert.doesNotMatch(insert ?? '', /DO UPDATE/);
+        assert.match(insert, /ON CONFLICT \(batch_id, supplier, item_id\) DO NOTHING/);
+        assert.doesNotMatch(insert, /DO UPDATE/);
+        assert.doesNotMatch(insert, /previous_public_date/);
+        assert.doesNotMatch(insert, /public_date_drift_sec/);
+        assert.doesNotMatch(insert, /public_date_changed/);
+        assert.doesNotMatch(insert, /mapping_drift/);
     });
 });
 
 after(async () => {
-    // 假表已还原；这里只关闭连接池，避免 node --test 在空闲连接上挂住。
+    // 假表已还原；只关闭连接池，避免 node --test 在空闲连接上挂住。
     await pool.end().catch(() => undefined);
 });

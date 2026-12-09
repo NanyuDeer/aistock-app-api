@@ -76,21 +76,18 @@ function call(app: Express, path: string, token: string | null = INTERNAL_TOKEN)
 const originalQuery = (pool as any).query.bind(pool);
 
 const ROW = {
+    id: '101',
     item_id: '1599940',
     series_key: 'CN111275',
     indicator: 'CN_CPI_YOY',
     period: '2026-11',
     observed_at: new Date('2026-12-09T12:47:00.000Z'),
     public_date: new Date('2026-12-09T01:30:00.000Z'),
-    previous_public_date: null,
-    public_date_changed: false,
-    public_date_drift_sec: null,
     forecast_value: '0.6',
     actual_value: '0.6',
     revised_value: null,
     previous_value: '0.7',
     unit: '%',
-    mapping_drift: false,
     source_ref: 'wscn:macrodatas:1599940',
 };
 
@@ -120,22 +117,31 @@ describe('GET /internal/macro/expectation-pit', () => {
         assert.match(result.json?.message ?? '', /cutoff is required/);
     });
 
-    it('period 非 YYYY-MM → 400', async () => {
-        const result = await call(
-            buildApp(),
-            `${BASE}?indicator=CN_CPI_YOY&period=2026-11-01&cutoff=2026-12-09T21:02:00%2B08:00`,
-        );
-        assert.equal(result.status, 400);
-        assert.match(result.json?.message ?? '', /period is required/);
+    it('period 非合法 YYYY-MM → 400', async () => {
+        for (const period of ['2026-11-01', '2026-13', '2026-00', '2026-1']) {
+            const result = await call(
+                buildApp(),
+                `${BASE}?indicator=CN_CPI_YOY&period=${period}&cutoff=2026-12-09T21:02:00%2B08:00`,
+            );
+            assert.equal(result.status, 400, `period=${period} 应 400`);
+            assert.match(result.json?.message ?? '', /invalid period/);
+        }
     });
 
-    it('cutoff 非 ISO → 400', async () => {
-        const result = await call(
-            buildApp(),
-            `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=not-a-time`,
-        );
-        assert.equal(result.status, 400);
-        assert.match(result.json?.message ?? '', /invalid cutoff/);
+    it('cutoff 非法 → 400（无时区 / 纯日期 / 不存在的日历日 / 乱码）', async () => {
+        for (const cutoff of [
+            '2026-12-09T21:02:00', // 无时区
+            '2026-12-09', // 纯日期
+            '2026-02-30T00:00:00Z', // 不存在的日历日
+            'not-a-time',
+        ]) {
+            const result = await call(
+                buildApp(),
+                `${BASE}?indicator=CN_CPI_YOY&period=2026-11&cutoff=${encodeURIComponent(cutoff)}`,
+            );
+            assert.equal(result.status, 400, `cutoff=${cutoff} 应 400`);
+            assert.match(result.json?.message ?? '', /invalid cutoff/);
+        }
     });
 
     it('缺 indicator → 400', async () => {
