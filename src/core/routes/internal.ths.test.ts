@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import test, { after, before } from 'node:test'
+import test, { after, afterEach, before } from 'node:test'
 import express from 'express'
 import internalRouter from './internal'
 import * as ThsBoardService from '../../modules/quote/ThsBoardService'
@@ -146,6 +146,18 @@ function patchGetThsDaily(impl: ThsBoardService.ThsDailyDeps['getThsDaily']): vo
     ThsBoardService.__dailyDeps.getThsDaily = impl
 }
 
+// 2026-12-10 方案 A：daily 路由在收盘后追加当日实时 bar。
+// 依赖全部注入（now/交易日/前一交易日/当日快照），用例不打真实 Tushare/同花顺。
+const BASE_DAILY_DEPS = { ...ThsBoardService.__dailyDeps }
+function patchDailyDeps(overrides: Partial<ThsBoardService.ThsDailyDeps>): void {
+    Object.assign(ThsBoardService.__dailyDeps, overrides)
+}
+afterEach(() => {
+    Object.assign(ThsBoardService.__dailyDeps, BASE_DAILY_DEPS)
+    ThsBoardService.__resetBoardTodayQuoteCache()
+    delete process.env.THS_DAILY_APPEND_TODAY
+})
+
 test('GET /internal/ths/885525.TI/daily?start=20250101&end=20251231 -> 200 rows', async () => {
     patchGetThsDaily(async () => [
         { ts_code: '885525.TI', trade_date: '20250102', pct_change: 1.23 },
@@ -241,4 +253,102 @@ test('GET /internal/ths/:code/daily 紧凑格式行为不变（回归护栏）',
 test('GET /internal/ths/:code/daily 非法日期格式仍 400（位数不足）', async () => {
     const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=2026051&end=20260918', INTERNAL_TOKEN)
     assert.equal(res.status, 400)
+})
+
+// ============ 2026-12-10 方案 A：收盘后追加当日实时 bar ============
+// 背景：Tushare ths_daily 每日 19:20/21:00 才更新，rhythm 收盘卡 17:30 取不到当日行。
+// 口径：同花顺 today.js 现价 / Tushare 最后一根 close - 1（与 ths_daily 同源，实测误差 ≤0.005 pct）。
+
+const TUSHARE_ROWS = [
+    { ts_code: '885525.TI', trade_date: '20261208', pct_change: 1, close: 100 },
+    { ts_code: '885525.TI', trade_date: '20261209', pct_change: 1, close: 110 },
+]
+
+/** 收盘后就绪的依赖：16:00、交易日、前一交易日 20261209、当日快照 121 点。 */
+function patchAfterClose(overrides: Partial<ThsBoardService.ThsDailyDeps> = {}): void {
+    patchDailyDeps({
+        now: () => new Date('2026-12-10T16:00:00+08:00'),
+        isTradingDay: () => true,
+        previousTradingDay: () => '20261209',
+        getTodayQuote: async () => ({ date: '20261210', price: 121, open: 115, high: 122, low: 114 }),
+        ...overrides,
+    })
+}
+
+type DailyBody = { code: number; data: { days: number; rows: ThsBoardService.ThsBoardDailyRow[] } }
+
+test('daily 收盘后追加当日 bar：pct_chg=121/110-1，close/open/high/low 来自 today.js', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose()
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal(res.status, 200)
+    const body = res.body as DailyBody
+    assert.equal(body.data.days, 3)
+    const last = body.data.rows[2]
+    assert.equal(last.trade_date, '20261210')
+    assert.equal(last.close, 121)
+    assert.equal(last.open, 115)
+    assert.equal(last.high, 122)
+    assert.equal(last.low, 114)
+    assert.equal(last.vol, null)
+    assert.equal(last.amount, null)
+    assert.ok(Math.abs((last.pct_chg as number) - 10) < 1e-9, `pct_chg=${last.pct_chg}`)
+})
+
+test('daily 收盘前（15:05 前）不追加当日 bar', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose({ now: () => new Date('2026-12-10T14:59:00+08:00') })
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    const body = res.body as DailyBody
+    assert.equal(body.data.days, 2)
+    assert.equal(body.data.rows[1].trade_date, '20261209')
+})
+
+test('daily 非交易日不追加当日 bar', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose({ isTradingDay: () => false })
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 2)
+})
+
+test('daily 请求 end 早于今日时不追加（basis 滞后场景）', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose()
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261209', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 2)
+})
+
+test('daily Tushare 末根与前一交易日不连续（有缺口）时不追加', async () => {
+    patchGetThsDaily(async () => [TUSHARE_ROWS[0]])
+    patchAfterClose()
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 1)
+})
+
+test('daily Tushare 已含当日行时不重复追加', async () => {
+    patchGetThsDaily(async () => [...TUSHARE_ROWS, { ts_code: '885525.TI', trade_date: '20261210', pct_change: 9, close: 120 }])
+    patchAfterClose()
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    const rows = (res.body as DailyBody).data.rows
+    assert.equal(rows.length, 3)
+    assert.equal(rows[2].pct_chg, 9)
+})
+
+test('daily 当日快照失败/日期不符时不追加（降级为原行为）', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose({ getTodayQuote: async () => null })
+    let res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 2)
+
+    patchAfterClose({ getTodayQuote: async () => ({ date: '20261209', price: 121, open: null, high: null, low: null }) })
+    res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 2)
+})
+
+test('daily 开关 THS_DAILY_APPEND_TODAY=0 时关闭追加以便回滚', async () => {
+    patchGetThsDaily(async () => TUSHARE_ROWS)
+    patchAfterClose()
+    process.env.THS_DAILY_APPEND_TODAY = '0'
+    const res = await makeGetRequest(port, '/internal/ths/885525.TI/daily?start=20261201&end=20261210', INTERNAL_TOKEN)
+    assert.equal((res.body as DailyBody).data.days, 2)
 })

@@ -1,5 +1,25 @@
 # Changelog — aistock-app-api
 
+## [master] 2026-12-10 — 板块日 K 收盘后追加当日实时 bar（方案 A）
+
+**开发者**: Aria
+
+### 新增
+
+- `modules/quote/ThsBoardService.ts`：`/internal/ths/:code/daily` 在交易日 15:05 后、请求 `end >= 今日`、Tushare `ths_daily` 末根恰为前一交易日时，用同花顺 `today.js` 追加一根当日 bar（`pct_chg=现价/末根 close-1`，`close/open/high/low` 取 today.js，`vol/amount` 保 null）。
+- 每板块每交易日最多 1 次 `today.js`（进程内 `code+交易日` 缓存）；缺口/失败/非交易日/15:05 前一律不追加；`THS_DAILY_APPEND_TODAY=0` 回滚。
+
+### 测试
+
+- `src/core/routes/internal.ths.test.ts` 新增 8 例（收盘后追加/15:05 前/非交易日/`end<今日`/缺口/已含当日/快照失败与日期不符/开关关闭），21/21 通过；`npx tsc --noEmit` EXIT=0。
+- 真实数据：886050 / 881121 / 885959 均追加 `20261210` 行，pct 1.2380 / 1.8372 / 1.4415，与同花顺 realhead 官方 1.24 / 1.84 / 1.44 一致。
+
+### 影响
+
+- rhythm_master 17:30 收盘卡可拿到当日板块 pct；prediction_validator / condition_met 的 `today_open/high/low` 收盘后改用真正当日行（已与用户确认接受）。
+
+---
+
 ## [feat/review-rerun-readonly] 2026-12-05 — review 新旧链回放只读接口（G13）
 
 **开发者**: Aria
