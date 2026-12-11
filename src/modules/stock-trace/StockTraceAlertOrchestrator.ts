@@ -46,6 +46,20 @@ export class StockTraceAlertOrchestrator {
             movement_view: movementView,
         };
         const event = await this.getEventContext(eventId);
+        const cutoff = process.env.STOCK_TRACE_MAJOR_CAUSE_NOTIFY_FROM;
+        if (cutoff !== undefined) {
+            const cutoffTime = Date.parse(cutoff);
+            const eventTime = event?.triggeredAt.getTime() ?? Number.NaN;
+            if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(cutoff)
+                || !Number.isFinite(cutoffTime) || !Number.isFinite(eventTime)) {
+                console.warn('[StockTrace] major-cause notification skipped: invalid cutoff or event time');
+                return;
+            }
+            if (eventTime < cutoffTime) {
+                console.info('[StockTrace] historical major-cause notification suppressed', { eventId });
+                return;
+            }
+        }
         await this.pushSecondary(eventId, 'a_grade_major_cause', payload, {
             artifactId,
             notification: event ? {
