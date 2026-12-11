@@ -39,7 +39,9 @@ export async function loadStates(from: string, to: string): Promise<StateFacts[]
         `SELECT trade_date::text AS d, traded_count, breadth_up_ratio, breadth_median_pct,
                 limit_up_count, limit_down_count, ew_ret,
                 bucket_breadth, bucket_limit, bucket_momentum, bucket_vol, bucket_margin, bucket_dispersion,
-                spec_version
+                spec_version,
+                -- 行版本溯源：同一次读取取原值，保留微秒（PG 文本直出，不经 JS Date）
+                computed_at::text AS computed_at
            FROM state_daily
           WHERE trade_date BETWEEN $1::date AND $2::date
           ORDER BY trade_date ASC`,
@@ -62,6 +64,7 @@ export async function loadStates(from: string, to: string): Promise<StateFacts[]
             dispersion: bucket(x.bucket_dispersion),
         },
         specVersion: String(x.spec_version),
+        computedAt: x.computed_at === null ? null : String(x.computed_at),
     }));
 }
 
