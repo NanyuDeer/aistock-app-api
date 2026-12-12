@@ -10,6 +10,7 @@
  * 静默降级等于让读的人以为这就是全部事实。
  */
 
+import { buildRowVersionId, formatShanghaiTime } from './rowVersion';
 import {
     BUCKET_LABELS,
     CALIBER_LABELS,
@@ -27,6 +28,11 @@ export interface StateFacts {
     ewRet: number;
     buckets: Record<string, number | null>;
     specVersion: string;
+    /**
+     * 该行的计算时间（Asia/Shanghai，保留微秒；来自同一次 loadStates 读取）。
+     * 只做溯源用，不参与任何判定。缺省 null = 旧行为/旧数据。
+     */
+    computedAt?: string | null;
 }
 
 export interface RarityFacts {
@@ -77,7 +83,14 @@ export interface BaselineProvenance {
  * 因为 `{phase: null}` 会被读成「有数据但没状态」。
  */
 export interface InsightProvenance {
-    state: { table: 'state_daily'; trade_date: string; spec_version: string };
+    state: {
+        table: 'state_daily';
+        trade_date: string;
+        spec_version: string;
+        /** 状态行版本（`state_daily_row:D@spec#computed_at`）；同一交易日重算会变 */
+        row_version_id?: string | null;
+        computed_at?: string | null;
+    };
     claims: BaselineProvenance[];
     purge: {
         table: 'margin_purge_daily';
@@ -524,6 +537,12 @@ export function buildProvenance(
             table: 'state_daily',
             trade_date: state.date,
             spec_version: state.specVersion,
+            row_version_id: buildRowVersionId({
+                tradeDate: state.date,
+                specVersion: state.specVersion,
+                computedAt: state.computedAt ?? null,
+            }),
+            computed_at: formatShanghaiTime(state.computedAt),
         },
         claims: baseline.map((b) => ({
             cell: b.cell,
