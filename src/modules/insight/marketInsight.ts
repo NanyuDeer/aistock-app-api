@@ -88,7 +88,7 @@ export interface InsightProvenance {
         trade_date: string;
         spec_version: string;
         /** 状态行版本（`state_daily_row:D@spec#computed_at`）；同一交易日重算会变 */
-        row_version?: string | null;
+        row_version_id?: string | null;
         computed_at?: string | null;
     };
     claims: BaselineProvenance[];
@@ -537,7 +537,7 @@ export function buildProvenance(
             table: 'state_daily',
             trade_date: state.date,
             spec_version: state.specVersion,
-            row_version: buildRowVersionId({
+            row_version_id: buildRowVersionId({
                 tradeDate: state.date,
                 specVersion: state.specVersion,
                 computedAt: state.computedAt ?? null,

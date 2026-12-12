@@ -84,7 +84,7 @@ describe('buildRowVersionId — 与 agent-py 同构', () => {
 });
 
 describe('同一交易日同 spec 的两次重算 — 版本必须可区分且互不覆盖', () => {
-    it('只差微秒 → 两个不同 row_version；冻结的 A 仍引用 A', () => {
+    it('只差微秒 → 两个不同 row_version_id；冻结的 A 仍引用 A', () => {
         // 同一天、同 spec，只差 1 微秒：旧实现（毫秒精度）会算出同一个版本
         const runA = facts('2026-12-11 18:51:18.088416+08');
         const runB = facts('2026-12-11 18:51:18.088417+08');
@@ -95,21 +95,21 @@ describe('同一交易日同 spec 的两次重算 — 版本必须可区分且�
 
         const payloadB = buildProvenance(runB, null, []);
 
-        assert.notEqual(payloadA.state.row_version, payloadB.state.row_version);
+        assert.notEqual(payloadA.state.row_version_id, payloadB.state.row_version_id);
         assert.equal(
-            payloadB.state.row_version,
+            payloadB.state.row_version_id,
             'state_daily_row:2026-12-11@v1#2026-12-11T18:51:18.088417+08:00',
         );
         // 当前 payload 引用 B，冻结的 A 仍引用 A（没有被“最新版”顶掉）
         assert.equal(
-            payloadB.state.row_version,
+            payloadB.state.row_version_id,
             'state_daily_row:2026-12-11@v1#2026-12-11T18:51:18.088417+08:00',
         );
         assert.equal(
-            frozenA.state.row_version,
+            frozenA.state.row_version_id,
             'state_daily_row:2026-12-11@v1#2026-12-11T18:51:18.088416+08:00',
         );
-        assert.notEqual(frozenA.state.row_version, payloadB.state.row_version);
+        assert.notEqual(frozenA.state.row_version_id, payloadB.state.row_version_id);
         // 时间字段同样保留微秒
         assert.equal(frozenA.state.computed_at, '2026-12-11T18:51:18.088416+08:00');
         assert.equal(payloadB.state.computed_at, '2026-12-11T18:51:18.088417+08:00');
