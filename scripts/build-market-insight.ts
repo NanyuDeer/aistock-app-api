@@ -16,6 +16,7 @@
 
 import pool from '../src/core/db';
 import { selectCells } from '../src/modules/insight/claimEmission';
+import { writeMarketInsightAndArchive } from '../src/modules/insight/m4Archive';
 import {
     buildBaselineItem,
     buildInsight,
@@ -85,15 +86,17 @@ async function main(): Promise<void> {
         return;
     }
 
-    await pool.query(
-        `INSERT INTO market_insight_daily (trade_date, payload, spec_version)
-         VALUES ($1::date, $2::jsonb, $3)
-         ON CONFLICT (trade_date) DO UPDATE
-            SET payload = EXCLUDED.payload,
-                spec_version = EXCLUDED.spec_version,
-                computed_at = now()`,
-        [insight.date, JSON.stringify(insight), insight.spec_version],
-    );
+    // 主链写入 + M4 自动留档共用同一个 PostgreSQL client；写入成功后归档失败不阻断主链
+    const client = await pool.connect();
+    try {
+        await writeMarketInsightAndArchive(client, {
+            tradeDate: insight.date,
+            payload: insight as unknown as Record<string, unknown>,
+            specVersion: insight.spec_version,
+        });
+    } finally {
+        client.release();
+    }
 
     console.log(`[研判] 现象：${insight.phenomenon}`);
     console.log(`[研判] 约束：${insight.constraint}`);

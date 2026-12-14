@@ -8,6 +8,11 @@
  * 改为逐日 `cellsAt` 现场重算 PIT 格子 —— 12-01 的结论只能看到 12-01 及以前
  * 已实现的样本，否则就是用未来行情解释过去。
  *
+ * M4 正式样本边界：本脚本只做历史回填，**不生成正式 M4 样本**。
+ * 它不写 case.json/slot.json/manifest.json，也不调用 m4Archive / 读取
+ * AISTOCK_M4_ARCHIVE_ROOT——回填发生在事后，无法证明某行版本在 cutoff 前可读，
+ * 不能作为正式准入样本；正式样本只来自 build-market-insight.ts 的当日写入留档。
+ *
  * 用法：
  *   node --import tsx scripts/backfill-market-insight.ts                 # 最近 20 个交易日
  *   node --import tsx scripts/backfill-market-insight.ts --last 60
