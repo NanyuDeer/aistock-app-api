@@ -349,6 +349,77 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         assert.equal(logs.some((l) => l.message === 'm4_archive_failed'), true);
     });
 
+    it('同版本晚到重试保留首次合格归档（不覆盖/不降级）', async () => {
+        const root = tempRoot();
+        const first = makeArchiveObjects();
+        const { logger, logs } = collectingLogger();
+        const firstRun = await writeMarketInsightAndArchive(
+            makeFakeClient(first).client,
+            { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
+            { archiveRoot: root, logger },
+        );
+        assert.equal(firstRun.ok, true);
+        assert.equal(firstRun.admissionStatus, 'qualified');
+        const archiveDir = firstRun.archiveDir as string;
+        const manifestPath = path.join(archiveDir, 'manifest.json');
+        const originalManifest = fs.readFileSync(manifestPath);
+        const originalState = fs.readFileSync(path.join(archiveDir, 'state_daily.json'));
+
+        // 同一版本（相同 state_row_version + payload_computed_at），晚到 19:10 重试
+        const retry = makeArchiveObjects({ readAt: '2026-12-14T19:10:00.123456+08:00' });
+        const retryResult = await writeMarketInsightAndArchive(
+            makeFakeClient(retry).client,
+            { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
+            { archiveRoot: root, logger },
+        );
+        assert.equal(retryResult.ok, true);
+        assert.equal(retryResult.duplicateKept, true);
+        assert.equal(retryResult.admissionStatus, 'qualified');
+        assert.equal(retryResult.archiveDir, archiveDir);
+        assert.deepEqual(fs.readFileSync(manifestPath), originalManifest);
+        assert.deepEqual(fs.readFileSync(path.join(archiveDir, 'state_daily.json')), originalState);
+        const kept = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        assert.equal(kept.read_at, '2026-12-14T18:30:12.123456+08:00');
+        assert.ok(
+            logs.some((l) => l.message === 'm4_archive_existing_kept' && l.fields?.reason === 'existing_qualified_kept'),
+        );
+    });
+
+    it('成功解析两行前失败：记录 captured=failed 且 read_at 为 null', async () => {
+        const root = tempRoot();
+        const fixture = makeArchiveObjects();
+        const brokenPayload = {
+            ...fixture.readPayload,
+            market_insight_daily: null,
+        };
+        const client = {
+            query: async (sql: string) => {
+                if (sql.includes('INSERT INTO market_insight_daily')) {
+                    return { rows: [{ computed_at: fixture.upsertComputedRaw }] };
+                }
+                if (sql.includes('SELECT json_build_object')) {
+                    return { rows: [{ archive: JSON.stringify(brokenPayload) }] };
+                }
+                throw new Error('unexpected SQL');
+            },
+        } as unknown as PoolClient;
+        const { logger, logs } = collectingLogger();
+        const res = await writeMarketInsightAndArchive(
+            client,
+            { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
+            { archiveRoot: root, logger },
+        );
+        assert.equal(res.ok, false);
+        assert.equal(res.captureStatus, 'failed');
+        assert.match(String(res.failureReason), /m4_archive_rows_missing/);
+        assert.ok(logs.some((l) => l.message === 'm4_archive_failed'));
+        const failedManifestPath = res.manifestPath as string;
+        assert.ok(failedManifestPath && fs.existsSync(failedManifestPath));
+        const failed = JSON.parse(fs.readFileSync(failedManifestPath, 'utf8'));
+        assert.equal(failed.capture_status, 'failed');
+        assert.equal(failed.read_at, null);
+    });
+
     it('主链 upsert 失败仍然抛出（只有归档失败才吞异常）', async () => {
         const fixture = makeArchiveObjects();
         const client = {

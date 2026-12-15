@@ -61,6 +61,8 @@ export interface M4ArchiveResult {
     manifest?: M4ArchiveManifest;
     failureReason?: string;
     reasons: string[];
+    /** 同版本已有归档被保留（未覆盖首次合格归档）时为 true */
+    duplicateKept?: boolean;
 }
 
 export interface M4ArchiveLogger {
@@ -341,10 +343,13 @@ export async function archiveMarketInsightAfterUpsert(options: {
         if (!read.state_daily || !read.market_insight_daily) {
             throw new Error('m4_archive_rows_missing');
         }
-        readAt = String(read.read_at ?? '');
-        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+08:00$/.test(readAt)) {
-            throw new Error(`m4_archive_read_at_invalid:${readAt}`);
+        // 成功取得并解析两行（state_daily / market_insight_daily）之后才记录 read_at；
+        // 解析或行缺失失败时 read_at 保持 null，失败 manifest 不携带伪读取时刻。
+        const candidateReadAt = String(read.read_at ?? '');
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+08:00$/.test(candidateReadAt)) {
+            throw new Error(`m4_archive_read_at_invalid:${candidateReadAt}`);
         }
+        readAt = candidateReadAt;
 
         const stateRow = read.state_daily;
         const insightRow = read.market_insight_daily;
@@ -412,6 +417,40 @@ export async function archiveMarketInsightAfterUpsert(options: {
         const versionDirName = safePathSegment(stateRowVersion ?? 'unknown');
         const payloadDirName = safePathSegment(payloadComputedAt || 'unknown');
         const finalDir = path.join(root, tradeDate, versionDirName, payloadDirName);
+        const manifestPath = path.join(finalDir, 'manifest.json');
+
+        // 同版本保留首次合格归档：已有合格归档（或首个非合格归档且本次仍非合格）不覆盖。
+        if (fs.existsSync(finalDir)) {
+            let existing: M4ArchiveManifest | null = null;
+            try {
+                existing = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as M4ArchiveManifest;
+            } catch {
+                existing = null;
+            }
+            if (existing !== null && existing.capture_status === 'captured') {
+                const existingQualified = existing.admission_status === 'qualified';
+                if (existingQualified || manifest.admission_status !== 'qualified') {
+                    logger.info('m4_archive_existing_kept', {
+                        trade_date: tradeDate,
+                        archive_dir: finalDir,
+                        reason: existingQualified ? 'existing_qualified_kept' : 'existing_first_kept',
+                        read_at: existing.read_at,
+                        admission_status: existing.admission_status,
+                    });
+                    return {
+                        ok: true,
+                        captureStatus: 'captured',
+                        admissionStatus: existing.admission_status,
+                        archiveDir: finalDir,
+                        manifestPath,
+                        manifest: existing,
+                        reasons: existing.reasons ?? [],
+                        duplicateKept: true,
+                    };
+                }
+            }
+        }
+
         const finalParent = path.dirname(finalDir);
         fs.mkdirSync(finalParent, { recursive: true });
         tmpDir = fs.mkdtempSync(path.join(finalParent, '.tmp-'));
@@ -424,7 +463,7 @@ export async function archiveMarketInsightAfterUpsert(options: {
         fs.writeFileSync(path.join(tmpDir, 'manifest.json'), manifestBytes);
 
         // 成功后原子改名到正式目录（同版本重算时保留旧版本目录语义：
-        // 新内容放新版本目录；同 key 碰撞时替换自身，不触碰其它版本目录）
+        // 新内容放新版本目录；同 key 碰撞仅在旧归档非合格而新归档合格时替换）
         if (fs.existsSync(finalDir)) {
             const backup = `${finalDir}.old-${Date.now()}-${process.pid}`;
             fs.renameSync(finalDir, backup);
@@ -443,7 +482,6 @@ export async function archiveMarketInsightAfterUpsert(options: {
             tmpDir = null;
         }
 
-        const manifestPath = path.join(finalDir, 'manifest.json');
         logger.info('m4_archive_captured', {
             trade_date: tradeDate,
             archive_dir: finalDir,
