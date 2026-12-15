@@ -44,7 +44,15 @@ async function main(): Promise<void> {
                 payload: scenario.payload_for_upsert ?? {},
                 specVersion: 'v1',
             },
-            { archiveRoot: input.archive_root },
+            {
+                archiveRoot: input.archive_root,
+                readAtClock: () =>
+                    String(
+                        (scenario as { read_at_clock?: string }).read_at_clock ??
+                            (scenario.read_payload.read_at as string | undefined) ??
+                            '',
+                    ),
+            },
         );
         results.push({
             ok: res.ok,

@@ -131,6 +131,22 @@ function normalizeShanghai(value: string): string {
     return formatShanghaiTime(value) ?? value;
 }
 
+/** 把 epoch 毫秒 + 毫秒内微秒（0..999）格式化为 Asia/Shanghai 的 ISO 微秒时间。 */
+export function formatShanghaiMicros(epochMs: number, microsWithinMs: number): string {
+    const shifted = new Date(epochMs + 8 * 3600 * 1000);
+    const base = shifted.toISOString().slice(0, 19);
+    const msPart = ((epochMs % 1000) + 1000) % 1000;
+    const micros = msPart * 1000 + Math.max(0, Math.min(999, Math.trunc(microsWithinMs)));
+    return `${base}.${String(micros).padStart(6, '0')}+08:00`;
+}
+
+/** 现场记录读取时刻：两行成功返回并解析完成后由应用侧调用（微秒 +08:00）。 */
+export function nowShanghaiMicros(): string {
+    const epochMs = Date.now();
+    const subMsMicros = Number((process.hrtime.bigint() % 1_000_000n) / 1000n);
+    return formatShanghaiMicros(epochMs, subMsMicros);
+}
+
 function toJsonBytes(value: unknown): Buffer {
     return Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
 }
@@ -280,6 +296,8 @@ export async function archiveMarketInsightAfterUpsert(options: {
     upsertComputedAt: string;
     archiveRoot?: string | null;
     logger?: M4ArchiveLogger;
+    /** 可注入读取时刻时钟（测试用）；默认在解析两行后现场取 nowShanghaiMicros() */
+    readAtClock?: () => string;
 }): Promise<M4ArchiveResult> {
     const logger = { ...defaultLogger, ...(options.logger ?? {}) };
     const tradeDate = options.tradeDate;
@@ -343,14 +361,6 @@ export async function archiveMarketInsightAfterUpsert(options: {
         if (!read.state_daily || !read.market_insight_daily) {
             throw new Error('m4_archive_rows_missing');
         }
-        // 成功取得并解析两行（state_daily / market_insight_daily）之后才记录 read_at；
-        // 解析或行缺失失败时 read_at 保持 null，失败 manifest 不携带伪读取时刻。
-        const candidateReadAt = String(read.read_at ?? '');
-        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+08:00$/.test(candidateReadAt)) {
-            throw new Error(`m4_archive_read_at_invalid:${candidateReadAt}`);
-        }
-        readAt = candidateReadAt;
-
         const stateRow = read.state_daily;
         const insightRow = read.market_insight_daily;
         const stateRawComputedAt = String(read.state_computed_at ?? stateRow.computed_at ?? '');
@@ -370,6 +380,14 @@ export async function archiveMarketInsightAfterUpsert(options: {
                 ? (insightRow.payload as Record<string, unknown>)
                 : {};
         payloadRowVersion = payloadRowVersionId(payloadObj) || null;
+
+        // 成功取得并解析两行后**现场**记录 read_at（不是查询发起/数据库 statement 时间）：
+        // 查询 19:00 前发起但 19:00 后才完成时，read_at 落在 19:00 后 → 拒绝准入。
+        const candidateReadAt = (options.readAtClock ?? nowShanghaiMicros)();
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+08:00$/.test(candidateReadAt)) {
+            throw new Error(`m4_archive_read_at_invalid:${candidateReadAt}`);
+        }
+        readAt = candidateReadAt;
 
         const admission = evaluateM4Admission({
             tradeDate,
@@ -552,7 +570,11 @@ export async function archiveMarketInsightAfterUpsert(options: {
 export async function writeMarketInsightAndArchive(
     client: PoolClient,
     input: M4WriteInput,
-    options: { archiveRoot?: string | null; logger?: M4ArchiveLogger } = {},
+    options: {
+        archiveRoot?: string | null;
+        logger?: M4ArchiveLogger;
+        readAtClock?: () => string;
+    } = {},
 ): Promise<M4ArchiveResult> {
     const upsert = await client.query<{ computed_at: string }>(
         `INSERT INTO market_insight_daily (trade_date, payload, spec_version)
@@ -576,5 +598,6 @@ export async function writeMarketInsightAndArchive(
         upsertComputedAt,
         archiveRoot,
         logger: options.logger,
+        readAtClock: options.readAtClock,
     });
 }

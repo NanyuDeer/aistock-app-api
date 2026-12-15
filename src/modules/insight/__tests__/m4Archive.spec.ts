@@ -146,7 +146,7 @@ describe('writeMarketInsightAndArchive — 同 client / 单次只读 SELECT / �
         const result = await writeMarketInsightAndArchive(
             client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => fixture.readAt },
         );
 
         assert.equal(result.ok, true);
@@ -214,6 +214,48 @@ describe('writeMarketInsightAndArchive — 同 client / 单次只读 SELECT / �
         assert.equal(parentEntries.some((n) => n.startsWith('.tmp-')), false);
     });
 
+    it('查询 19:00 前发起、19:00 后完成：现场 read_at 超 19:00 必须拒绝准入', async () => {
+        const root = tempRoot();
+        // 数据库查询时间戳（readPayload.read_at）落在 19:00 前，表示查询在 19:00 前发起；
+        // 应用侧在解析完成后现场记录 read_at = 19:00:10 → 必须拒绝准入。
+        const fixture = makeArchiveObjects({ readAt: '2026-12-14T18:59:50.000000+08:00' });
+        const { client } = makeFakeClient(fixture);
+        let queryReturned = false;
+        const originalQuery = client.query.bind(client);
+        const wrappedClient = {
+            query: async (sql: string, values?: unknown[]) => {
+                const out = await originalQuery(sql as never, values as never);
+                if (sql.includes('SELECT json_build_object')) queryReturned = true;
+                return out;
+            },
+        } as unknown as PoolClient;
+        const { logger } = collectingLogger();
+        let clockCalls = 0;
+        const result = await writeMarketInsightAndArchive(
+            wrappedClient,
+            { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
+            {
+                archiveRoot: root,
+                logger,
+                readAtClock: () => {
+                    clockCalls += 1;
+                    assert.equal(queryReturned, true, 'read_at 必须在查询返回并解析后记录');
+                    return '2026-12-14T19:00:10.000000+08:00';
+                },
+            },
+        );
+        assert.equal(clockCalls, 1);
+        assert.equal(result.ok, true);
+        assert.equal(result.captureStatus, 'captured');
+        assert.equal(result.admissionStatus, 'rejected');
+        assert.ok(result.reasons.includes('read_after_cutoff'));
+        const manifest = JSON.parse(
+            fs.readFileSync(result.manifestPath as string, 'utf8'),
+        );
+        assert.equal(manifest.read_at, '2026-12-14T19:00:10.000000+08:00');
+        assert.equal(manifest.admission_status, 'rejected');
+    });
+
     it('同日重算保留旧版本和新版本两个目录', async () => {
         const root = tempRoot();
         const { logger } = collectingLogger();
@@ -222,7 +264,7 @@ describe('writeMarketInsightAndArchive — 同 client / 单次只读 SELECT / �
         const firstRun = await writeMarketInsightAndArchive(
             makeFakeClient(first).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => first.readAt },
         );
         assert.equal(firstRun.ok, true);
         const firstDir = firstRun.archiveDir as string;
@@ -237,7 +279,7 @@ describe('writeMarketInsightAndArchive — 同 client / 单次只读 SELECT / �
         const secondRun = await writeMarketInsightAndArchive(
             makeFakeClient(second).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => second.readAt },
         );
         assert.equal(secondRun.ok, true);
         const secondDir = secondRun.archiveDir as string;
@@ -268,7 +310,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const result = await writeMarketInsightAndArchive(
             makeFakeClient(fixture).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => fixture.readAt },
         );
         assert.equal(result.ok, true);
         assert.equal(result.captureStatus, 'captured');
@@ -289,6 +331,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
             upsertComputedAt: fixture.upsertComputedRaw,
             archiveRoot: root,
             logger: collectingLogger().logger,
+            readAtClock: () => fixture.readAt,
         });
         assert.equal(result.ok, true);
         assert.equal(result.admissionStatus, 'rejected');
@@ -307,6 +350,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
             upsertComputedAt: '2026-12-14 10:31:00.000000+00',
             archiveRoot: root,
             logger: collectingLogger().logger,
+            readAtClock: () => fixture.readAt,
         });
         assert.equal(result.ok, true);
         assert.equal(result.admissionStatus, 'rejected');
@@ -324,7 +368,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const result = await writeMarketInsightAndArchive(
             client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: rootIsFile, logger },
+            { archiveRoot: rootIsFile, logger, readAtClock: () => fixture.readAt },
         );
         assert.equal(result.ok, false);
         assert.equal(result.captureStatus, 'failed');
@@ -342,7 +386,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const result = await writeMarketInsightAndArchive(
             makeFakeClient(fixture).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: null, logger },
+            { archiveRoot: null, logger, readAtClock: () => fixture.readAt },
         );
         assert.equal(result.ok, false);
         assert.equal(result.failureReason, 'archive_root_unconfigured');
@@ -356,7 +400,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const firstRun = await writeMarketInsightAndArchive(
             makeFakeClient(first).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => first.readAt },
         );
         assert.equal(firstRun.ok, true);
         assert.equal(firstRun.admissionStatus, 'qualified');
@@ -370,7 +414,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const retryResult = await writeMarketInsightAndArchive(
             makeFakeClient(retry).client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => retry.readAt },
         );
         assert.equal(retryResult.ok, true);
         assert.equal(retryResult.duplicateKept, true);
@@ -407,7 +451,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
         const res = await writeMarketInsightAndArchive(
             client,
             { tradeDate: '2026-12-14', payload: { date: '2026-12-14' }, specVersion: 'v1' },
-            { archiveRoot: root, logger },
+            { archiveRoot: root, logger, readAtClock: () => fixture.readAt },
         );
         assert.equal(res.ok, false);
         assert.equal(res.captureStatus, 'failed');
@@ -432,7 +476,7 @@ describe('evaluate / 归档失败与准入拒绝', () => {
                 writeMarketInsightAndArchive(
                     client,
                     { tradeDate: '2026-12-14', payload: {}, specVersion: 'v1' },
-                    { archiveRoot: tempRoot(), logger: collectingLogger().logger },
+                    { archiveRoot: tempRoot(), logger: collectingLogger().logger, readAtClock: () => fixture.readAt },
                 ),
             /upsert boom/,
         );
