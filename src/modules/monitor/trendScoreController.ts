@@ -216,15 +216,16 @@ export class TrendScoreController {
         });
     }
 
-    private static async saveToDB(symbol: string, result: { score: number; label: string; expectedMultiple: string; description: string; aiConclusion: string; dimScores: number[]; dimensions: unknown[]; rawData: unknown; ma60Excluded: boolean; updatedAt: string }): Promise<void> {
+    private static async saveToDB(symbol: string, result: { score: number; label: string; expectedMultiple: string; description: string; aiConclusion: string; dimScores: number[]; dimensions: unknown[]; ma60Excluded: boolean; updatedAt: string }): Promise<void> {
         const today = shanghaiDateStr();
-        const rawDataJson = result.rawData ? JSON.stringify(result.rawData) : null;
 
+        // raw_data（整份取数快照，约 380KB/行）只写不读，已停止持久化；
+        // 历史数据由迁移 043 重建表回收。
         try {
             await pool.query(`
                 INSERT INTO trend_scores
-                    (symbol, score_date, score, label, expected_multiple, description, ai_conclusion, dim_scores, dimensions, raw_data, ma60_excluded, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    (symbol, score_date, score, label, expected_multiple, description, ai_conclusion, dim_scores, dimensions, ma60_excluded, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (symbol, score_date) DO UPDATE SET
                     score = EXCLUDED.score,
                     label = EXCLUDED.label,
@@ -233,36 +234,13 @@ export class TrendScoreController {
                     ai_conclusion = EXCLUDED.ai_conclusion,
                     dim_scores = EXCLUDED.dim_scores,
                     dimensions = EXCLUDED.dimensions,
-                    raw_data = EXCLUDED.raw_data,
                     ma60_excluded = EXCLUDED.ma60_excluded,
                     updated_at = EXCLUDED.updated_at
             `, [
                 symbol, today, result.score, result.label, result.expectedMultiple,
                 result.description, result.aiConclusion, JSON.stringify(result.dimScores),
-                JSON.stringify(result.dimensions), rawDataJson, result.ma60Excluded, result.updatedAt,
+                JSON.stringify(result.dimensions), result.ma60Excluded, result.updatedAt,
             ]);
-        } catch {
-            try {
-                await pool.query(`
-                    INSERT INTO trend_scores
-                        (symbol, score_date, score, label, expected_multiple, description, ai_conclusion, dim_scores, dimensions, ma60_excluded, updated_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                    ON CONFLICT (symbol, score_date) DO UPDATE SET
-                        score = EXCLUDED.score,
-                        label = EXCLUDED.label,
-                        expected_multiple = EXCLUDED.expected_multiple,
-                        description = EXCLUDED.description,
-                        ai_conclusion = EXCLUDED.ai_conclusion,
-                        dim_scores = EXCLUDED.dim_scores,
-                        dimensions = EXCLUDED.dimensions,
-                        ma60_excluded = EXCLUDED.ma60_excluded,
-                        updated_at = EXCLUDED.updated_at
-                `, [
-                    symbol, today, result.score, result.label, result.expectedMultiple,
-                    result.description, result.aiConclusion, JSON.stringify(result.dimScores),
-                    JSON.stringify(result.dimensions), result.ma60Excluded, result.updatedAt,
-                ]);
-            } catch {}
-        }
+        } catch {}
     }
 }

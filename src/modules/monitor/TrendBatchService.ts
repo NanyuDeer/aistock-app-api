@@ -14,6 +14,29 @@ export interface TrendBatchResult {
 }
 
 /**
+ * 趋势评分 upsert（不含 raw_data）。
+ *
+ * raw_data 是整份 Tushare 取数快照（约 380KB/行），写入后没有任何读取方，
+ * 曾使 trend_scores 的 TOAST 膨胀到 7GB；2026-12-10 起停止持久化，
+ * 历史空间由迁移 043 重建表回收。
+ */
+export const TREND_SCORE_UPSERT_SQL = `
+    INSERT INTO trend_scores
+        (symbol, score_date, score, label, expected_multiple, description, ai_conclusion, dim_scores, dimensions, ma60_excluded, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    ON CONFLICT (symbol, score_date) DO UPDATE SET
+        score = EXCLUDED.score,
+        label = EXCLUDED.label,
+        expected_multiple = EXCLUDED.expected_multiple,
+        description = EXCLUDED.description,
+        ai_conclusion = EXCLUDED.ai_conclusion,
+        dim_scores = EXCLUDED.dim_scores,
+        dimensions = EXCLUDED.dimensions,
+        ma60_excluded = EXCLUDED.ma60_excluded,
+        updated_at = EXCLUDED.updated_at
+`;
+
+/**
  * 预筛选条件常量（保守档）
  *
  * 设计原则：预筛比 vetoCheck 更严。vetoCheck 是阶段2的生存底线（5000万成交额+非ST），
@@ -331,23 +354,11 @@ export class TrendBatchService {
                     // skipVeto=true：预筛选已用相同标准（20日日均成交额 + ST）过滤，
                     // 无需在 calculateTrendScore 内部重复调用 vetoCheck
                     const result = await TrendScoreService.calculateTrendScore(symbol, undefined, undefined, true);
-                    const rawDataJson = result.rawData ? JSON.stringify(result.rawData) : null;
 
-                    await pool.query(`
-                        INSERT INTO trend_scores
-                            (symbol, score_date, score, label, expected_multiple, description, ai_conclusion, dim_scores, dimensions, raw_data, ma60_excluded, updated_at)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                        ON CONFLICT (symbol, score_date) DO UPDATE SET
-                            score = EXCLUDED.score, label = EXCLUDED.label,
-                            expected_multiple = EXCLUDED.expected_multiple,
-                            description = EXCLUDED.description, ai_conclusion = EXCLUDED.ai_conclusion,
-                            dim_scores = EXCLUDED.dim_scores, dimensions = EXCLUDED.dimensions,
-                            raw_data = EXCLUDED.raw_data, ma60_excluded = EXCLUDED.ma60_excluded,
-                            updated_at = EXCLUDED.updated_at
-                    `, [
+                    await pool.query(TREND_SCORE_UPSERT_SQL, [
                         symbol, today, result.score, result.label, result.expectedMultiple,
                         result.description, result.aiConclusion, JSON.stringify(result.dimScores),
-                        JSON.stringify(result.dimensions), rawDataJson, result.ma60Excluded, result.updatedAt,
+                        JSON.stringify(result.dimensions), result.ma60Excluded, result.updatedAt,
                     ]);
                     successCount++;
 

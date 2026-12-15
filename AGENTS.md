@@ -285,6 +285,7 @@ Python Agent 服务通过以下接口获取 A 股数据（需携带 `X-Internal-
 | `GET /internal/market/close-snapshot` | Tushare | 当日完整收盘快照（15:30 门禁 + 交易日/数据完整性校验） |
 | `GET /internal/market/last-close-snapshot` | Tushare | **严格早于今天的最近交易日**收盘快照（盘中/空窗/非交易日回退用；目标日数据缺失则 409） |
 | `GET /internal/quote/:symbol/kline` | Tushare | 个股日 K 线（P5 D41：days≤120、klt=101、fqt∈{0,1,2}；复用 TushareKlineService，返回英文键行 trade_date/open/high/low/close/pct_chg） |
+| `GET /internal/ths/:code/daily?start=&end=` | Tushare + 同花顺 | 板块区间日 K（`pct_change`→`pct_chg` 契约键，升序）。**2026-12-10 起**：交易日 15:05 后若请求 `end >= 今日` 且 Tushare 末根恰为前一交易日，追加一根当日实时 bar（`today.js` 现价/开高低；pct=现价/末根 close-1，实测与 `ths_daily` 同源误差 ≤0.005 pct）；缺口/失败/非交易日/15:05 前不追加，`THS_DAILY_APPEND_TODAY=0` 可关闭。**注意**：prediction_validator/condition_met 也会消费该路由，收盘后其 `today_open/high/low` 将改用真正的当日行。 |
 | `GET /internal/index/quotes` | 腾讯行情 | A 股指数快照（P5 工作线 B：6 位纯数字代码、逗号分隔去重、上限 MAX_SYMBOLS；复用 IndexQuoteController 缓存+腾讯源，驼峰输出 index/name/price/changePercent/changeAmount；腾讯源失败单指数 → null 不整体 500） |
 | `POST /internal/push/market-event` | 推送 | 市场事件重磅推送（Python morning_agent 触发） |
 | `POST /internal/usage/records` | chat_token_usage | 记录一次对话 token 用量（Python ws.py 计费回调；user_id 必填非空、token 字段非负整数；成功 `{code:200,data:{id}}`） |

@@ -60,6 +60,7 @@
 - 机构调研推荐使用 `HotBurstService`，交易日多次检测
 - 飞书消息 AI 任务每分钟执行一次；仅处理正文/OCR非空且已有候选股票代码的消息，失败不自动重试
 - 趋势股批量评分由 cron 调度（凌晨 2 点），含60日均线剔除规则（连续两日跌破60日线→从Top列表剔除）
+- **趋势评分不持久化 raw_data**（2026-12-10）：此前每条评分把整份 Tushare 取数快照（4-5 年财务/行情/股东/THS，约 380KB/行）写入 `trend_scores.raw_data`，18k 行使 TOAST 膨胀到 7.4GB，但全仓无任何读取方。现已停止写入并由迁移 `043_trend_scores_drop_raw_data.sql` 重建表回收空间；新增列前必须先确认有真实读取方。
 - 趋势股评分技术面 K 线展示数据用腾讯**前复权**日K（`TencentKlineService.getKLine` + `parseTencentKlineToTrendKline`，fqt=1，近120日），消除除权/除息导致的不复权价格断裂假跳变（如源杰科技 2026-05-18 除权后 40% 断裂）；获取失败回退 Tushare 不复权数据
 - 业绩预测自动更新由 cron 调度（凌晨 0 点）
 - 业绩报告自动更新（`PerformanceReportAutoUpdateService`，凌晨 0 点）：**无候选池**，按日期增量发现四类数据，各类型只查自己的发现源：

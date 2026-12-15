@@ -1745,7 +1745,6 @@ async function start() {
                 ai_conclusion TEXT,
                 dim_scores JSON NOT NULL,
                 dimensions JSON NOT NULL,
-                raw_data JSON,
                 ma60_excluded BOOLEAN NOT NULL DEFAULT FALSE,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 UNIQUE(symbol, score_date)
