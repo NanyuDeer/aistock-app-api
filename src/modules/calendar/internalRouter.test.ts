@@ -238,3 +238,46 @@ test('GET /events ?importance=high 只返回 high 行（终审 C2）', async () 
     assert.equal(bad.json.code, 400)
   } finally { server.close() }
 })
+
+test('GET /internal/calendar/economic 经济日历：信封 + 参数校验 + importanceMin 过滤', async () => {
+  const app = express()
+  app.use(express.json())
+  app.use('/internal/calendar', calendarInternalRouter)
+  const server = app.listen(0, '127.0.0.1')
+  await new Promise((r) => server.on('listening', r))
+  const port = (server.address() as AddressInfo).port
+  const original = (pool as any).query
+  try {
+    ;(pool as any).query = async (sql: string, params?: unknown[]) => {
+      if (!String(sql).includes('FROM economic_calendar')) return { rows: [], rowCount: 0 }
+      const base = [
+        { id: 1, event_key: 'US_CPI', title_raw: 'CPI（12月）', country: 'US', importance: 5, event_date: '2027-01-13', time_precision: 'day', event_time: null, timezone: 'America/New_York', source: 'jpm_2027' },
+        { id: 2, event_key: 'US_PPI', title_raw: 'PPI（12月）', country: 'US', importance: 3, event_date: '2027-01-14', time_precision: 'day', event_time: null, timezone: 'America/New_York', source: 'jpm_2027' },
+      ]
+      // importanceMin 存在时 params=[dateFrom,dateTo,importanceMin]
+      const min = params && params.length >= 3 ? Number(params[2]) : undefined
+      return { rows: min === undefined ? base : base.filter((r) => r.importance >= min), rowCount: 2 }
+    }
+    const ok = await makeJsonRequest(port, 'GET', '/internal/calendar/economic?dateFrom=2027-01-01&dateTo=2027-01-31')
+    assert.equal(ok.status, 200)
+    assert.equal(ok.json.code, 200)
+    assert.ok(Array.isArray(ok.json.data.events))
+    assert.equal(ok.json.data.events.length, 2)
+    assert.equal(ok.json.data.events[0].time_precision, 'day')
+    assert.equal(ok.json.data.events[0].event_time, null)
+
+    const filtered = await makeJsonRequest(port, 'GET', '/internal/calendar/economic?dateFrom=2027-01-01&dateTo=2027-01-31&importanceMin=4')
+    assert.equal(filtered.json.code, 200)
+    assert.ok(filtered.json.data.events.every((e: any) => e.importance >= 4))
+
+    const badDate = await makeJsonRequest(port, 'GET', '/internal/calendar/economic?dateFrom=2027-01-01')
+    assert.equal(badDate.status, 400)
+    const badImp = await makeJsonRequest(port, 'GET', '/internal/calendar/economic?dateFrom=2027-01-01&dateTo=2027-01-31&importanceMin=9')
+    assert.equal(badImp.status, 400)
+    const badImp2 = await makeJsonRequest(port, 'GET', '/internal/calendar/economic?dateFrom=2027-01-01&dateTo=2027-01-31&importanceMin=abc')
+    assert.equal(badImp2.status, 400)
+  } finally {
+    ;(pool as any).query = original
+    server.close()
+  }
+})
