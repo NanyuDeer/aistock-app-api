@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { PriceTriggerDetector } from './PriceTriggerDetector';
 import { StockTraceService } from './StockTraceService';
 import { StockTraceSnapshotService } from './StockTraceSnapshotService';
+import { saveReview } from './RefutationService';
 import { StockTraceResultService, type ExternalResultInput } from './StockTraceResultService';
 import { StockTraceArtifactService } from './StockTraceArtifactService';
 import { StockTraceJobService } from './StockTraceJobService';
@@ -197,6 +198,19 @@ router.post('/results', async (req: Request, res: Response) => {
         const message = error instanceof Error ? error.message : 'Result generation failed';
         res.status(message === 'snapshot_not_found' ? 404 : 422).json({ code: message === 'snapshot_not_found' ? 404 : 422, message });
     }
+});
+
+router.post('/refutations', async (req: Request, res: Response) => {
+    if (process.env.STOCK_REFUTATION_ENABLED !== 'true' || INTERNAL_TOKEN === 'change-me-in-production') {
+        res.status(403).json({ code: 403, message: 'Disabled' });
+        return;
+    }
+    const saved = await saveReview(req.body);
+    if (!saved) {
+        res.status(422).json({ code: 422, message: 'Invalid review' });
+        return;
+    }
+    res.json({ code: 200, data: { saved } });
 });
 
 router.post('/results/external', async (req: Request, res: Response) => {
