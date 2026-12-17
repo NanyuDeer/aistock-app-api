@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildBriefEnvelope, buildMiddayEnvelope } from '../src/core/routes/briefingEnvelope'
+import { buildBriefEnvelope, buildMiddayEnvelope, mapUpcomingEvents } from '../src/core/routes/briefingEnvelope'
 
 function makeBriefContent(briefType: 'morning' | 'evening') {
   return {
@@ -290,4 +290,76 @@ test('pre/mid slot：evening_extras 恒为 null', () => {
     },
   })
   assert.equal(midday.evening_extras, null)
+})
+
+test('pre slot：upcoming_events 投影本周关注（day 精度不带时刻 + 最多 5 条）', () => {
+  const content = makeBriefContent('morning') as Record<string, unknown>
+  content.upcoming_events = [
+    {
+      event_key: 'US_CPI', title: 'CPI（12月）', country: 'US', importance: 5,
+      event_date: '2026-11-25', time_precision: 'day', event_time: '21:30',
+      timezone: 'America/New_York', source: 'jpm_2027',
+    },
+    {
+      event_key: 'US_FOMC', title: 'FOMC 会议', country: 'US', importance: 5,
+      event_date: '2026-11-26', time_precision: 'exact', event_time: '21:30',
+      timezone: 'America/New_York', source: 'jpm_2027',
+    },
+  ]
+  const envelope = buildBriefEnvelope({
+    slot: 'pre',
+    date: '2026-11-22',
+    brief: { content },
+  })
+
+  const upcoming = envelope.display_report.upcoming_events
+  assert.ok(upcoming)
+  assert.equal(upcoming.length, 2)
+  // FE-2 红线：day 精度不得带时刻，即便上游误传了 event_time
+  assert.equal(upcoming[0].time_precision, 'day')
+  assert.equal(upcoming[0].event_time, null)
+  assert.equal(upcoming[1].time_precision, 'exact')
+  assert.equal(upcoming[1].event_time, '21:30')
+  assert.equal(typeof upcoming[0].a_share_closed, 'boolean')
+})
+
+test('pre slot：无 upcoming_events 时不下发该字段（旧响应形状不变）', () => {
+  const envelope = buildBriefEnvelope({
+    slot: 'pre',
+    date: '2026-11-22',
+    brief: { content: makeBriefContent('morning') },
+  })
+  assert.equal(Object.prototype.hasOwnProperty.call(envelope.display_report, 'upcoming_events'), false)
+})
+
+test('post slot：不投影 upcoming_events', () => {
+  const content = {
+    ...makeBriefContent('evening'),
+    upcoming_events: [{
+      event_key: 'US_CPI', title: 'CPI（12月）', importance: 5,
+      event_date: '2026-11-25', time_precision: 'day',
+    }],
+  }
+  const envelope = buildBriefEnvelope({
+    slot: 'post',
+    date: '2026-11-22',
+    brief: { content },
+  })
+  assert.equal(Object.prototype.hasOwnProperty.call(envelope.display_report, 'upcoming_events'), false)
+})
+
+test('mapUpcomingEvents 丢弃无 title/坏日期行并按 importance 截断到 5 条', () => {
+  const rows = [
+    { event_key: 'BAD1', event_date: '2026-11-25' }, // 无 title 丢弃
+    { event_key: 'BAD2', title: 'x', event_date: 'not-a-date' },
+    ...Array.from({ length: 8 }, (_, i) => ({
+      event_key: `E${i}`, title: `事件${i}`, importance: 5,
+      event_date: `2026-11-2${i}`, time_precision: 'day',
+    })),
+  ]
+  const mapped = mapUpcomingEvents(rows)
+  assert.equal(mapped.length, 5)
+  assert.equal(mapped[0].timezone, 'America/New_York')
+  assert.equal(mapped[0].source, 'jpm_2027')
+  assert.equal(mapped[0].event_time, null)
 })

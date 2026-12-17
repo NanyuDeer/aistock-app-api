@@ -10,6 +10,8 @@
  * 由前端按 slot 决定展示哪些块。
  */
 
+import { TradingCalendarService } from '../../shared/utils/TradingCalendarService'
+
 export type BriefingSlot = 'pre' | 'mid' | 'post'
 export type BriefingReportType = 'morning' | 'midday' | 'evening'
 
@@ -43,6 +45,26 @@ export interface BriefingDisplayReport {
     highlight: BriefingHighlight | null
     sections: BriefingSection[]
     risks: string[]
+    /** 任务 2：晨报「本周关注」宏观日历（仅 pre 且 brief_morning 带 upcoming_events 时非空）。 */
+    upcoming_events?: BriefingUpcomingEvent[]
+}
+
+/** 晨报「本周关注」单条宏观事件（来自 economic_calendar 表的预告，非真实值）。 */
+export interface BriefingUpcomingEvent {
+    event_key: string
+    title: string
+    country: string
+    importance: number
+    /** 事件日期 YYYY-MM-DD（美东日期口径，见 timezone） */
+    event_date: string
+    /** day = 只知道当天；exact = 知道具体时刻 */
+    time_precision: 'day' | 'exact'
+    /** 仅 exact 精度有值；day 精度为 null（前端显示「待公布」） */
+    event_time: string | null
+    timezone: string
+    source: string
+    /** 落在 A 股休市日（FE-5）——由 app-api 按交易日历计算 */
+    a_share_closed?: boolean
 }
 
 export interface BriefingIndexPerf {
@@ -211,6 +233,55 @@ function mapBriefItem(item: unknown, slot: 'pre' | 'post', index: number): Brief
     }
 }
 
+/**
+ * 晨报「本周关注」（任务 2）：把 brief_morning.upcoming_events 投成信封数组。
+ *
+ * 规则（对齐 FE-2 红线）：
+ * - day 精度不带 event_time（写死 null），前端只能显示「待公布」；
+ * - 无 title / event_date 的脏行直接丢弃；
+ * - 最多 5 条（上游 upcoming_this_week 已截断，这里再兜一层）；
+ * - `a_share_closed` 由 app-api 按交易日历算（FE-5：落在 A 股休市日的美国事件标注）。
+ */
+export function mapUpcomingEvents(value: unknown): BriefingUpcomingEvent[] {
+    const rows = asArray(value) ?? []
+    const out: BriefingUpcomingEvent[] = []
+    for (const row of rows) {
+        const record = asRecord(row)
+        if (!record) continue
+        const title = nonEmptyString(record.title)
+        const eventDate = nonEmptyString(record.event_date)
+        if (!title || !eventDate || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) continue
+        const precision = nonEmptyString(record.time_precision) === 'exact' ? 'exact' : 'day'
+        const importanceRaw = asFiniteNumber(record.importance)
+        const importance = importanceRaw === null ? 0 : Math.max(0, Math.min(5, Math.round(importanceRaw)))
+        out.push({
+            event_key: nonEmptyString(record.event_key) ?? '',
+            title,
+            country: nonEmptyString(record.country) ?? 'US',
+            importance,
+            event_date: eventDate,
+            time_precision: precision,
+            event_time: precision === 'exact' ? nonEmptyString(record.event_time) : null,
+            timezone: nonEmptyString(record.timezone) ?? 'America/New_York',
+            source: nonEmptyString(record.source) ?? 'jpm_2027',
+            a_share_closed: isAShareClosedOn(eventDate),
+        })
+        if (out.length >= 5) break
+    }
+    return out
+}
+
+function isAShareClosedOn(isoDate: string): boolean {
+    // 交易日判断走全局唯一的 TradingCalendarService（trading_calendar 表权威，
+    // 未加载时降级为周一~周五）。异常吞掉返 false（不标注），不阻断信封投影。
+    try {
+        const [y, m, d] = isoDate.split('-').map(Number)
+        return !TradingCalendarService.isTradingDay(new Date(y, m - 1, d, 12))
+    } catch {
+        return false
+    }
+}
+
 function asFiniteNumber(value: unknown): number | null {
     if (typeof value === 'number' && Number.isFinite(value)) return value
     if (typeof value === 'string' && value.trim()) {
@@ -342,6 +413,10 @@ export function buildBriefEnvelope(input: BriefEnvelopeInput): BriefingEnvelope 
     const broadcastContent = input.broadcast?.content
     const dialogue = asArray(broadcastContent?.dialogue)
 
+    // 任务 2：晨报「本周关注」宏观日历（仅 pre 且 brief_morning 带该字段时才投影；
+    // 晚报不产出，缺省不下发以保持旧响应形状不变）
+    const upcomingEvents = input.slot === 'pre' ? mapUpcomingEvents(content.upcoming_events) : []
+
     return {
         schema_version: 'briefing.v1',
         report_type: input.slot === 'pre' ? 'morning' : 'evening',
@@ -353,6 +428,7 @@ export function buildBriefEnvelope(input: BriefEnvelopeInput): BriefingEnvelope 
             highlight,
             sections,
             risks: [],
+            ...(upcomingEvents.length ? { upcoming_events: upcomingEvents } : {}),
         },
         podcast_brief: dialogue ?? content.podcast_brief ?? null,
         audio_path: nonEmptyString(broadcastContent?.audio_path),

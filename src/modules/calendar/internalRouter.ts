@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import { listDeliveryDates } from './CalendarRuleService'
 import { listEvents, upsertEvent, deleteEvent, toContractEvent } from './MarketCalendarEventService'
+import { listEconomicCalendar } from './EconomicCalendarService'
 
 export const calendarInternalRouter: Router = Router()
 
@@ -119,6 +120,33 @@ calendarInternalRouter.get('/earnings-density', async (req: Request, res: Respon
     res.json({ code: 200, data: { density: result.rows.map((r) => ({ date: r.ann_date, count: Number(r.count) })) } })
   } catch (err) {
     console.error('[Calendar] GET /earnings-density error:', err)
+    res.status(502).json({ code: 502, message: String(err) })
+  }
+})
+
+/** 经济日历（任务 2）：GET /internal/calendar/economic?dateFrom=&dateTo=&importanceMin=
+ * 读 044 建出的 economic_calendar 表，供 agent-py 的节奏卡 break_signals 和晨报「本周关注」使用。
+ * 只做预告读取，不写回真实值。 */
+calendarInternalRouter.get('/economic', async (req: Request, res: Response) => {
+  try {
+    const dateFrom = String(req.query.dateFrom ?? '')
+    const dateTo = String(req.query.dateTo ?? '')
+    if (!DATE_RE.test(dateFrom) || !DATE_RE.test(dateTo)) {
+      return res.status(400).json({ code: 400, message: 'dateFrom/dateTo 必填且须为 YYYY-MM-DD' })
+    }
+    const impRaw = req.query.importanceMin
+    let importanceMin: number | undefined
+    if (impRaw !== undefined && String(impRaw).trim() !== '') {
+      const n = Number(impRaw)
+      if (!Number.isInteger(n) || n < 1 || n > 5) {
+        return res.status(400).json({ code: 400, message: 'importanceMin 须为 1-5 整数' })
+      }
+      importanceMin = n
+    }
+    const events = await listEconomicCalendar(dateFrom, dateTo, importanceMin)
+    res.json({ code: 200, data: { events } })
+  } catch (err) {
+    console.error('[Calendar] GET /economic error:', err)
     res.status(502).json({ code: 502, message: String(err) })
   }
 })
