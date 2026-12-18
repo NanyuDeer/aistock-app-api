@@ -5,6 +5,7 @@ import { isAShareTradingTime } from '../../shared/utils/tradingTime';
 import { StockTraceService } from './StockTraceService';
 import { StockTraceArtifactService } from './StockTraceArtifactService';
 import { presentStockTraceAnalysis } from './StockTracePresentation';
+import { readReviews } from './RefutationService';
 import { StockTraceResultService } from './StockTraceResultService';
 import { StockTraceJobService } from './StockTraceJobService';
 import { InsightReportService } from './InsightReportService';
@@ -211,11 +212,15 @@ export class StockTraceController {
                 return;
             }
             const presentation = await presentEventAnalysis(eventId, event);
+            const reviews = auth?.id && presentation.artifact && process.env.STOCK_REFUTATION_ENABLED === 'true'
+                ? await readReviews(presentation.artifact.resultId).catch(() => null)
+                : undefined;
             res.json({
                 code: 200,
                 data: {
                     event_id: eventId,
                     trigger_revision: triggerRevision(event),
+                    refutations: reviews,
                     processing_status: presentation.processingStatus,
                     artifact: presentation.artifact,
                     unavailable: presentation.unavailable,
