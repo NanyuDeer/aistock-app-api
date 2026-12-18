@@ -1,0 +1,40 @@
+{
+  "code": 200,
+  "data": {
+    "source": "aistock",
+    "sourceVersion": "sha256:0f3e3cc44a41b2cbc14da0be0c9f0f16ed226820ff79f7c32279ac86d7d34e1f",
+    "availableThrough": "2026-12-18",
+    "exchange": "SSE",
+    "date": "2026-12-14",
+    "evidenceRef": "aistock://v1/daily/SSE/2026-12-14?sha256=9d02207eaecba518",
+    "sessions": [
+      {
+        "symbol": "600519.SH",
+        "status": "trading",
+        "bar": {
+          "open": 1535,
+          "high": 1549.89,
+          "low": 1533.01,
+          "close": 1539.8,
+          "volumeShares": 2760865,
+          "turnoverYuan": 4262662514.9999995
+        },
+        "previousClose": 1542,
+        "upperLimit": 1696.2,
+        "lowerLimit": 1387.8,
+        "lotSize": 100,
+        "priceTick": 0.01,
+        "corporateAction": "none",
+        "evidenceRef": "aistock://v1/stock_daily/600519.SH/2026-12-14?sha256=31b1eaab3fb8a49a"
+      }
+    ],
+    "missingSymbols": [],
+    "benchmarkBars": [
+      {
+        "symbol": "000300.SH",
+        "close": 3998.2548,
+        "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-14?sha256=5842154c03bbef73"
+      }
+    ]
+  }
+}

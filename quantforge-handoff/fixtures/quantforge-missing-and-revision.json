@@ -1,0 +1,420 @@
+{
+  "description": "QuantForge Phase 1B synthetic edge-case fixtures. Cases marked synthetic=true are contract fixtures, not production market data. Normal trading day lives in quantforge-daily-2026-12-14.json.",
+  "availableThrough": "2026-12-18",
+  "cases": [
+    {
+      "name": "non_trading_day_empty",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-12",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:76dc00442a862e13a6ca816386b5f2615f1d3eca1c0d3dcd84419d2ced24a144",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-12",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-12?sha256=0e6d83e74fbbbd30",
+          "sessions": [],
+          "missingSymbols": [],
+          "benchmarkBars": []
+        }
+      }
+    },
+    {
+      "name": "suspended_day",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-01",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:3e0115bc794330923344d862d96773ce6f5a8b7338d5ad5871dc20bd0c5b43d7",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-01",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-01?sha256=6b3add86a41f33f1",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "suspended",
+              "bar": null,
+              "previousClose": 1516.44,
+              "upperLimit": null,
+              "lowerLimit": null,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "none",
+              "evidenceRef": "aistock://v1/suspend_d/600519.SH/2026-12-01?sha256=8f12af41c89a8f7a"
+            }
+          ],
+          "missingSymbols": [],
+          "benchmarkBars": [
+            {
+              "symbol": "000300.SH",
+              "close": 4002.1,
+              "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-01?sha256=31c7a60a0bc47954"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "missing_security_daily",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-02",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:30256d2a574c33f28d77ece5a026c75e26449a7e758957c928c42c5c7e4d8a37",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-02",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-02?sha256=b503806a5bf7b27c",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "unknown",
+              "bar": null,
+              "previousClose": 1516.44,
+              "upperLimit": null,
+              "lowerLimit": null,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "unknown",
+              "evidenceRef": "aistock://v1/gap/600519.SH/2026-12-02?checked=calendar,stock_daily,suspend_d,adj_factor&sha256=224fc43cc7e24b69"
+            }
+          ],
+          "missingSymbols": [
+            "600519.SH"
+          ],
+          "benchmarkBars": [
+            {
+              "symbol": "000300.SH",
+              "close": 4005.2,
+              "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-02?sha256=ed0d1d0b4aed6a72"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "missing_benchmark",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-03",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:4abfd63c88fc0a2e76b4b54c7635a18ebe741a469946c0762335b4e8b60477b4",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-03",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-03?sha256=9ef029b4304faafa",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "trading",
+              "bar": {
+                "open": 1525,
+                "high": 1532,
+                "low": 1521,
+                "close": 1528,
+                "volumeShares": 2000000,
+                "turnoverYuan": 3056000000
+              },
+              "previousClose": 1520,
+              "upperLimit": 1672,
+              "lowerLimit": 1368,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "none",
+              "evidenceRef": "aistock://v1/stock_daily/600519.SH/2026-12-03?sha256=f86d116d2a135ec0"
+            }
+          ],
+          "missingSymbols": [],
+          "benchmarkBars": []
+        }
+      }
+    },
+    {
+      "name": "corporate_action_unknown",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-04",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:ebc2d9e3d8b23e7777c5a1a2187b0f5182f6de4730205e8e0b3c40a85ceaa940",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-04",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-04?sha256=0f5abbbede99c52b",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "trading",
+              "bar": {
+                "open": 1529,
+                "high": 1538,
+                "low": 1526,
+                "close": 1534,
+                "volumeShares": 2100000,
+                "turnoverYuan": 3220000000
+              },
+              "previousClose": 1528,
+              "upperLimit": 1680.8,
+              "lowerLimit": 1375.2,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "unknown",
+              "evidenceRef": "aistock://v1/stock_daily/600519.SH/2026-12-04?sha256=b6f805e7ac0635cd"
+            }
+          ],
+          "missingSymbols": [],
+          "benchmarkBars": [
+            {
+              "symbol": "000300.SH",
+              "close": 4008.6,
+              "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-04?sha256=a980afacc1827590"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "revision_before",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-07",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:7f8e857f1875d12976c6304d34fc1fd85b05806588033ed1ded6166639d365a3",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-07",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-07?sha256=f5c8be89522b282a",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "trading",
+              "bar": {
+                "open": 1575,
+                "high": 1585,
+                "low": 1570,
+                "close": 1580,
+                "volumeShares": 2500000,
+                "turnoverYuan": 3950000000
+              },
+              "previousClose": 1572,
+              "upperLimit": 1729.2,
+              "lowerLimit": 1414.8,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "none",
+              "evidenceRef": "aistock://v1/stock_daily/600519.SH/2026-12-07?sha256=6f90591404b678dc"
+            }
+          ],
+          "missingSymbols": [],
+          "benchmarkBars": [
+            {
+              "symbol": "000300.SH",
+              "close": 4011.2,
+              "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-07?sha256=3c410f4b9da525b7"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "revision_after",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-07",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 200,
+      "response": {
+        "code": 200,
+        "data": {
+          "source": "aistock",
+          "sourceVersion": "sha256:4dd2b4f4379542ceae610f1811c772797a3614eb8092acf89cbc25f5ddfea946",
+          "availableThrough": "2026-12-18",
+          "exchange": "SSE",
+          "date": "2026-12-07",
+          "evidenceRef": "aistock://v1/daily/SSE/2026-12-07?sha256=29fd769be99cc479",
+          "sessions": [
+            {
+              "symbol": "600519.SH",
+              "status": "trading",
+              "bar": {
+                "open": 1575,
+                "high": 1585,
+                "low": 1570,
+                "close": 1582.3,
+                "volumeShares": 2500000,
+                "turnoverYuan": 3955750000
+              },
+              "previousClose": 1572,
+              "upperLimit": 1729.2,
+              "lowerLimit": 1414.8,
+              "lotSize": 100,
+              "priceTick": 0.01,
+              "corporateAction": "none",
+              "evidenceRef": "aistock://v1/stock_daily/600519.SH/2026-12-07?sha256=71c71adf46c6436c"
+            }
+          ],
+          "missingSymbols": [],
+          "benchmarkBars": [
+            {
+              "symbol": "000300.SH",
+              "close": 4011.2,
+              "evidenceRef": "aistock://v1/index_daily/000300.SH/2026-12-07?sha256=3c410f4b9da525b7"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "available_through_not_covered",
+      "synthetic": false,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-31",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 409,
+      "response": {
+        "code": 409,
+        "error": "date_after_available_through",
+        "message": "Requested date is later than availableThrough",
+        "data": {
+          "exchange": "SSE",
+          "date": "2026-12-31",
+          "availableThrough": "2026-12-18"
+        }
+      }
+    },
+    {
+      "name": "calendar_missing_or_gap",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "year": 2027
+      },
+      "httpStatus": 503,
+      "response": {
+        "code": 503,
+        "error": "calendar_incomplete",
+        "message": "Calendar coverage is incomplete for requested year",
+        "data": {
+          "source": "aistock",
+          "exchange": "SSE",
+          "year": 2027,
+          "availableThrough": "2026-12-18",
+          "calendarComplete": false,
+          "gaps": [
+            {
+              "from": "2027-10-01",
+              "to": "2027-10-08"
+            }
+          ],
+          "missingDateCount": 8
+        }
+      }
+    },
+    {
+      "name": "error_invalid_request",
+      "synthetic": false,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-14",
+        "symbols": [
+          "600519"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 400,
+      "response": {
+        "code": 400,
+        "error": "invalid_request",
+        "message": "Invalid query parameters"
+      }
+    },
+    {
+      "name": "error_upstream_unavailable",
+      "synthetic": true,
+      "request": {
+        "exchange": "SSE",
+        "date": "2026-12-11",
+        "symbols": [
+          "600519.SH"
+        ],
+        "benchmark": "000300.SH"
+      },
+      "httpStatus": 502,
+      "response": {
+        "code": 502,
+        "error": "upstream_unavailable",
+        "message": "Upstream market data is temporarily unavailable"
+      }
+    }
+  ]
+}
