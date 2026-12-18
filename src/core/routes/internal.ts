@@ -21,7 +21,7 @@ import { StockMonitorService } from '../../modules/monitor/service'
 import { TrendScoreService } from '../../modules/monitor/TrendScoreService'
 import { IndustryKGService, INDUSTRY_GRAPH_VERSION } from '../../modules/monitor/IndustryKGService'
 import { buildCausalInputs } from '../../modules/causal/causalInputsService'
-import { queryExpectationPit, isValidPeriod, parseIsoInstant } from '../../modules/causal/macroSnapshotService'
+import { queryExpectationPit, isValidPeriod, isValidCalendarDate, parseIsoInstant } from '../../modules/causal/macroSnapshotService'
 import { getMappings, getMappingsByDate, isValidDateParam, upsertMappings } from '../../modules/causal/eventNodeMappingService'
 import { buildBriefEnvelope, buildMiddayEnvelope } from './briefingEnvelope'
 import {
@@ -1197,8 +1197,8 @@ router.post('/market/causal-inputs', async (req: Request, res: Response) => {
  * 日历漂移同样在可见集内按观测顺序推导，不读任何写时派生值。
  *
  * query:
- *   indicator  必填，本批仅 CN_CPI_YOY
- *   period     必填，合法 YYYY-MM（00/13 月一律 400）
+ *   indicator  必填，宏观指标键
+ *   period     必填，合法 YYYY-MM，US_JOBLESS 使用 YYYY-MM-DD
  *   cutoff     必填，**必须带 Z 或明确 UTC 偏移**的 ISO 8601 时刻；
  *              无时区 / 纯日期 / 不存在的日历日一律 400。
  *              刻意不设默认值——默认「现在」会让回放偷偷前视。
@@ -1218,7 +1218,10 @@ router.get('/macro/expectation-pit', async (req: Request, res: Response) => {
     if (!indicator) {
         return res.status(400).json({ code: 400, message: 'indicator is required' })
     }
-    if (!isValidPeriod(period)) {
+    if (indicator === 'US_JOBLESS' && !isValidCalendarDate(period)) {
+        return res.status(400).json({ code: 400, message: 'invalid period (expected YYYY-MM-DD)' })
+    }
+    if (indicator !== 'US_JOBLESS' && !isValidPeriod(period)) {
         return res.status(400).json({ code: 400, message: 'invalid period (expected YYYY-MM, month 01-12)' })
     }
     if (!cutoffRaw) {

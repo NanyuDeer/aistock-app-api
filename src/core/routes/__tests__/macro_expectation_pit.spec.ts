@@ -17,6 +17,7 @@ import type { AddressInfo } from 'net';
 import express, { type Express } from 'express';
 import pool from '../../db';
 import redis from '../../redis';
+import { macroRouter } from '../macroRouter';
 import internalRouter from '../internal';
 
 const INTERNAL_TOKEN =
@@ -31,6 +32,7 @@ function buildApp(): Express {
     const app = express();
     app.use(express.json());
     app.use('/internal', internalRouter);
+    app.use('/api/macro', macroRouter);
     return app;
 }
 
@@ -201,5 +203,48 @@ describe('GET /internal/macro/expectation-pit', () => {
         );
         assert.equal(result.status, 502);
         assert.match(result.json?.message ?? '', /db down/);
+    });
+});
+
+describe('GET /api/macro/expectations', () => {
+    const path = '/api/macro/expectations';
+    it('显式 cutoff 不允许退回当前值，校验时区、重复参数和 N', async () => {
+        for (const input of ['cutoff=', 'cutoff=2026-12-09', 'cutoff=a&cutoff=b', 'n=1', 'n=31', 'n=3.5']) {
+            assert.equal((await call(buildApp(), path + '?' + input, null)).status, 400);
+        }
+    });
+
+    it('默认当前视图允许标记补跑，显式时点忽略外部 live 参数且排除补跑', async () => {
+        const calls: unknown[][] = [];
+        pool.query = (async (_sql: string, params: unknown[]) => {
+            calls.push(params);
+            return { rows: [{ ...ROW, selected: ROW.indicator, is_backfill: params[3], importance: 4 }] };
+        }) as typeof pool.query;
+        const current = await call(buildApp(), path, null);
+        assert.equal(current.status, 200);
+        const first = (result: CallResult) => (result.json?.data?.items as Record<string, unknown>[])[0];
+        assert.equal(first(current).isBackfill, true);
+        assert.equal(first(current).revision, 'insufficient');
+        const past = await call(buildApp(), path + '?cutoff=2026-12-09T20:47:00%2B08:00&n=4&live=true', null);
+        assert.equal(past.status, 200);
+        assert.equal(first(past).gap, 0);
+        assert.equal(first(past).isBackfill, false);
+        assert.equal(calls[1][1], ROW.observed_at.toISOString());
+        assert.equal(calls[1][4], 4);
+    });
+
+    it('数据库不可用返回 503，与成功但无观测区分', async () => {
+        stubQuery({ rows: [] });
+        assert.deepEqual((await call(buildApp(), path, null)).json?.data?.items, []);
+        stubQuery(new Error('unavailable'));
+        assert.equal((await call(buildApp(), path, null)).status, 503);
+    });
+
+    it('初请失业金按周末日期查询，月度指标仍按月校验', async () => {
+        stubQuery({ rows: [] });
+        const query = (period: string) => call(buildApp(),
+            BASE + '?indicator=US_JOBLESS&cutoff=2026-12-11T00:00:00Z&period=' + period);
+        assert.equal((await query('2026-12-05')).status, 200);
+        assert.equal((await query('2026-12')).status, 400);
     });
 });

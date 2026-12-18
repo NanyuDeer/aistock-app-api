@@ -21,7 +21,7 @@
 import pool from '../../core/db';
 import { ForecastVersionStore } from '../monitor/ForecastVersionStore';
 import type { ForecastVersionRow } from '../monitor/ForecastVersionStore';
-import { queryExpectations } from './macroExpectationService';
+import { querySnapshotExpectations } from './macroDynamics';
 import type { MacroExpectationView } from './macroExpectationService';
 import { queryIndustryGuidance } from './earningsGuidanceService';
 import type { IndustryGuidance } from './earningsGuidanceService';
@@ -110,7 +110,7 @@ export const defaultDeps: CausalInputsDeps = {
         return returns;
     },
     findConsensusAsOf: (symbol, at) => ForecastVersionStore.findAsOf(symbol, at),
-    queryExpectations: (at) => queryExpectations(at),
+    queryExpectations: querySnapshotExpectations,
     queryIndustryGuidance: () => queryIndustryGuidance(),
 };
 
