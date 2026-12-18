@@ -129,10 +129,7 @@ export function toNumber(value: unknown): number | null {
 }
 
 /**
- * 指标键匹配（**单一事实源**）。
- *
- * `normalizeIndicator` 与 V1-M1 快照采集（`macroSnapshotService`）都从这里取指标键，
- * 避免两张表用两套正则，进而让同一个上游条目在两张表里变成两个指标。
+ * 027 小时缓存的兼容匹配规则。追加台账按 macroIndicators 中核验过的序列采集。
  *
  * 返回 `null` 表示规则未覆盖——宁可缺，不造错键。
  */
@@ -323,9 +320,9 @@ export async function fetchAndStoreWithRetry(
 }
 
 /**
- * point-in-time 查询：某指标在 `at` 时刻可见的最新快照。
+ * 旧表小时缓存（仅供实时核对，禁止用于回测）。
  *
- * 按 as_of <= at 过滤，绝不使用事后修订的数据。
+ * 同小时的后续写入可能覆盖早先的值。
  */
 export async function queryExpectations(at: Date): Promise<Record<string, MacroExpectationView>> {
     const result = await pool.query<{
@@ -340,7 +337,7 @@ export async function queryExpectations(at: Date): Promise<Record<string, MacroE
         `SELECT DISTINCT ON (indicator)
                 indicator, period, previous, forecast, actual, importance, as_of
            FROM macro_expectations
-          WHERE as_of <= $1
+          WHERE as_of <= $1 AND NOT is_backfill
             AND importance >= $2
        ORDER BY indicator, as_of DESC`,
         [at.toISOString(), MIN_IMPORTANCE],

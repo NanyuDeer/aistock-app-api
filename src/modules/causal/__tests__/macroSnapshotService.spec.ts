@@ -251,7 +251,7 @@ describe('buildSnapshotRows', () => {
         assert.equal(rows[0].period, '2026-11');
     });
 
-    it('只留 CN_CPI_YOY：PPI/PMI 等记 not_target_indicator', () => {
+    it('CPI 序列挂错 PPI 标题或非目标社融时跳过', () => {
         const { rows, skipped } = buildSnapshotRows(
             [
                 REAL_CPI_ITEM,
@@ -287,7 +287,7 @@ describe('buildSnapshotRows', () => {
         assert.equal(noSeries.skipped[0].reason, 'missing_series_key');
     });
 
-    it('非中国条目直接忽略（不进 skipped 噪音）', () => {
+    it('中国序列挂错美国国家标记时忽略', () => {
         const { rows, skipped } = buildSnapshotRows(
             [{ ...REAL_CPI_ITEM, country: '美国' }],
             OBSERVED,

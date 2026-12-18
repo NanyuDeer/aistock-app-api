@@ -138,7 +138,9 @@ import { runIfTradingDay } from './shared/utils/cronGuards';
 import { tradingCalendarStore } from './shared/utils/tradingCalendarStore';
 import { TradingCalendarRefreshService } from './modules/market/TradingCalendarRefreshService';
 import { fetchAndStoreWithRetry } from './modules/causal/macroExpectationService';
-import { captureSnapshots, isSnapshotWriteEnabled } from './modules/causal/macroSnapshotService';
+import { macroRouter } from './core/routes/macroRouter';
+import { runSnapshotJob, checkSnapshotDay } from './modules/causal/macroSnapshotJob';
+import { isSnapshotWriteEnabled } from './modules/causal/macroSnapshotService';
 
 // core 基础设施
 import { ConfigController } from './core/routes/configController';
@@ -701,6 +703,8 @@ app.use('/api/predictions', predictionPublicRouter); // B2.1 历史预测跟踪�
 
 app.use('/api/fear-greed', fearGreedRouter); // 恐贪指数：公开查询（温度计 + 主面板）
 
+app.use('/api/macro', macroRouter); // 宏观预期，显式 cutoff 排除补跑
+
 // AI帮我选：结果对用户只读；生成接口仅供内部定时任务/运维凭 token 调用。
 app.use('/api/ai-stock-selection', aiStockSelectionRouter);
 app.use('/api/stock-selection', stockSelectionRouter);
@@ -759,26 +763,16 @@ cron.schedule('30 0 * * *', async () => {
 // 接口的历史 forecast 字段会被清空（实测：两个月前的指标只剩前值与实际值）。
 cron.schedule('30 20 * * *', async () => {
     await fetchAndStoreWithRetry(7);
+}, { timezone: 'Asia/Shanghai' });
 
-    // V1-M1 追加式台账（MACRO_SNAPSHOT_WRITE=1 才写，默认关）。
-    // 与旧表双写、互不影响：新表失败只告警，不回滚旧表行为，也不影响下一次调度。
-    if (!isSnapshotWriteEnabled()) return;
-    try {
-        const shanghaiToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-        const windowEnd = new Date(Date.parse(shanghaiToday) + 8 * 86_400_000)
-            .toISOString()
-            .slice(0, 10);
-        const captured = await captureSnapshots({ start: shanghaiToday, end: windowEnd });
-        console.log(
-            `[MacroSnapshot] batch=${captured.batchId} observed_at=${captured.observedAt} ` +
-                `rows=${captured.candidateRows} written=${captured.written}`,
-        );
-    } catch (err: unknown) {
-        console.error(
-            '[MacroSnapshot] 追加台账写入失败（旧表已写入，不影响下游）:',
-            err instanceof Error ? err.message : String(err),
-        );
-    }
+// 独立调度，不等待 027。早间留存公布前预期，午间和晚间补充中美实际值。
+cron.schedule('30 8,12,22 * * *', async () => {
+    if (isSnapshotWriteEnabled()) await runSnapshotJob();
+}, { timezone: 'Asia/Shanghai' });
+
+// 采集任务未触发时也能巡检，首轮在早间计划后 30 分钟。
+cron.schedule('0 9,13,23 * * *', async () => {
+    if (isSnapshotWriteEnabled()) await checkSnapshotDay();
 }, { timezone: 'Asia/Shanghai' });
 
 // 用户画像自动挖掘（一期）：每日 00:30（与维护类同簇）。

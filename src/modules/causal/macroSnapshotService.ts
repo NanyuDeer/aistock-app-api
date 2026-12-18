@@ -1,5 +1,5 @@
 /**
- * 宏观预期追加式观测台账（V1-M1）——只采 CN_CPI_YOY。
+ * 宏观预期追加式观测台账（V1-M1）——中美宏观指标。
  *
  * 为什么另起一张表：旧表 `macro_expectations` 的 `as_of` 截断到小时且
  * `ON CONFLICT DO UPDATE`，同一小时重跑会把「公布后才看到的 actual」写回早先那格，
@@ -29,16 +29,14 @@ import { randomUUID } from 'node:crypto';
 import pool from '../../core/db';
 import {
     fetchCalendar,
-    matchIndicatorRule,
     toNumber,
     type RawCalendarItem,
 } from './macroExpectationService';
 
-/** 本批只采这一个指标；其他指标一律不进新表。 */
-export const SNAPSHOT_INDICATORS = new Set(['CN_CPI_YOY']);
+import { matchSnapshotIndicator } from './macroIndicators';
+export { SNAPSHOT_INDICATORS } from './macroIndicators';
 
 export const SNAPSHOT_SUPPLIER = 'wscn';
-const WATCH_COUNTRY = '中国';
 
 /** 写入开关：默认关；关掉即回滚（已采集数据保留）。 */
 export function isSnapshotWriteEnabled(): boolean {
@@ -179,6 +177,7 @@ export interface SnapshotRow {
     calendarType: string | null;
     sourceRef: string;
     raw: string;
+    isBackfill: boolean;
 }
 
 export type SkipReason =
@@ -220,18 +219,21 @@ export function buildSnapshotRows(
     items: RawCalendarItem[],
     observedAt: Date,
     batchId: string,
+    isBackfill = false,
 ): BuildSnapshotResult {
     const rows: SnapshotRow[] = [];
     const skipped: SkippedItem[] = [];
 
     for (const item of items) {
         const country = String(item.country ?? '');
-        if (country !== WATCH_COUNTRY) continue;
+        if (country !== '中国' && country !== '美国') continue;
+        const seriesKey = String(item.wscn_ticker ?? '').trim();
+        if (seriesKey && !seriesKey.startsWith(country === '中国' ? 'CN' : 'US')) continue;
 
         const title = String(item.title ?? '').trim();
         if (!title) continue;
-        const matched = matchIndicatorRule(title, country);
-        if (!matched || !SNAPSHOT_INDICATORS.has(matched.indicator)) {
+        const indicator = matchSnapshotIndicator(title, country, seriesKey);
+        if (!indicator) {
             skipped.push({
                 itemId: typeof item.id === 'number' ? item.id : null,
                 title,
@@ -251,7 +253,6 @@ export function buildSnapshotRows(
             continue;
         }
 
-        const seriesKey = String(item.wscn_ticker ?? '').trim();
         if (!seriesKey) {
             skipped.push({ itemId, title, reason: 'missing_series_key' });
             continue;
@@ -270,18 +271,27 @@ export function buildSnapshotRows(
             observationDate = observationDateRaw;
         }
 
+        // 周度发布以周末日期为期，避免月内多次发布被当作同一事件。
+        let period = indicator === 'US_JOBLESS' ? observationDate : resolvePeriod(item);
         // 交叉校验：observation_date 的月份必须与标题统计月一致。
         // 上游改写标题或挂错期时两者会打架；此时不能替它挑一个，只能跳过并留痕。
         if (observationDate !== null) {
             const observedMonth = Number(observationDate.slice(5, 7));
             const statedMonth = titleMonth(title);
             if (statedMonth !== null && statedMonth !== observedMonth) {
-                skipped.push({ itemId, title, reason: 'observation_date_title_conflict' });
-                continue;
+                // 官方 PMI 有时把统计月首日写成上月末（1599741）。仅在标题和
+                // 上海排期均指向紧邻的下个月时采用该月，原始 observation_date 仍保留。
+                const next = new Date(Date.parse(observationDate) + 86_400_000).toISOString();
+                if (indicator !== 'CN_PMI_MFG' || next.slice(8, 10) !== '01' ||
+                    Number(next.slice(5, 7)) !== statedMonth || !item.public_date ||
+                    new Date(item.public_date * 1000 + 8 * 3600_000).toISOString().slice(0, 7) !== next.slice(0, 7)) {
+                    skipped.push({ itemId, title, reason: 'observation_date_title_conflict' });
+                    continue;
+                }
+                period = next.slice(0, 7);
             }
         }
 
-        const period = resolvePeriod(item);
         if (!period) {
             skipped.push({ itemId, title, reason: 'missing_period' });
             continue;
@@ -298,7 +308,8 @@ export function buildSnapshotRows(
             seriesKey,
             itemId,
             observedAt,
-            indicator: matched.indicator,
+            indicator,
+            isBackfill,
             period,
             country,
             titleRaw: title,
@@ -341,9 +352,9 @@ export async function saveSnapshots(rows: SnapshotRow[]): Promise<number> {
                   indicator, period, country, title_raw, unit,
                   previous_value, forecast_value, actual_value, revised_value,
                   observation_date, public_date,
-                  importance, calendar_type, source_ref, raw)
+                  importance, calendar_type, source_ref, raw, is_backfill)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
-                     $17,$18,$19,$20::jsonb)
+                     $17,$18,$19,$20::jsonb,$21)
              ON CONFLICT (batch_id, supplier, item_id) DO NOTHING`,
             [
                 row.batchId,
@@ -366,6 +377,7 @@ export async function saveSnapshots(rows: SnapshotRow[]): Promise<number> {
                 row.calendarType,
                 row.sourceRef,
                 row.raw,
+                row.isBackfill,
             ],
         );
         written += result.rowCount ?? 0;
@@ -398,6 +410,10 @@ export async function saveSnapshotsWithRetry(
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+export function shanghaiDay(now = new Date()): string {
+    return new Date(now.getTime() + 8 * 3600_000).toISOString().slice(0, 10);
+}
+
 export interface CaptureResult {
     batchId: string;
     observedAt: string;
@@ -409,35 +425,40 @@ export interface CaptureResult {
 }
 
 /**
- * 抓一次窗口 → 落库。
+ * 抓一次窗口，固定批次和观测时刻，写入重试仍用同一份响应。
  *
  * `observedAt` 在 HTTP 响应返回之后立即取，是「我方收到响应的时刻」，
  * 不截断到小时、不四舍五入。
  */
-export async function captureSnapshots(options: {
+export async function prepareSnapshots(options: {
     start: string;
     end: string;
-    now?: Date;
-}): Promise<CaptureResult> {
+    isBackfill?: boolean;
+}) {
     const items = await fetchCalendar(options.start, options.end);
-    const observedAt = options.now ?? new Date();
-    const batchId = randomUUID();
-    const { rows, skipped } = buildSnapshotRows(items, observedAt, batchId);
+    const observedAt = new Date();
+    const batchId: string = randomUUID();
+    // 按响应到达时的上海日期判断，避免漏传标记或跨午夜重试污染常规观测。
+    const isBackfill = options.isBackfill === true || options.start !== shanghaiDay(observedAt);
+    const start = Date.parse(options.start + 'T00:00:00+08:00') / 1000;
+    const end = Date.parse(options.end + 'T00:00:00+08:00') / 1000;
+    const { rows, skipped } = buildSnapshotRows(
+        items.filter(({ public_date }) => public_date != null && public_date >= start && public_date < end),
+        observedAt, batchId, isBackfill,
+    );
     // 归一化白名单外的条目是常态（一张日历里有几十个指标），只把「本该入库却被跳过」的
     // 原因打进日志：统计期冲突、非法 observation_date、缺 id/序列等都需要人看见。
     const notable = toNotableSkips(skipped);
     if (notable.length > 0) {
         console.warn('[MacroSnapshot] 跳过条目:', JSON.stringify(notable));
     }
-    const written = await saveSnapshotsWithRetry(rows);
-    return {
-        batchId,
-        observedAt: observedAt.toISOString(),
-        written,
-        candidateRows: rows.length,
-        skipped,
-        items,
-    };
+    return { batchId, observedAt: observedAt.toISOString(), candidateRows: rows.length, skipped, items, rows };
+}
+
+/** 单次验收采集沿用短间隔写入重试。每日任务在外层统一调度重试。 */
+export async function captureSnapshots(options: Parameters<typeof prepareSnapshots>[0]): Promise<CaptureResult> {
+    const { rows, ...batch } = await prepareSnapshots(options);
+    return { ...batch, written: await saveSnapshotsWithRetry(rows) };
 }
 
 // ---- PIT 读数（只读） ----
@@ -454,6 +475,7 @@ export type PitBlocker =
     | 'cross_item_not_paired';
 
 export interface PitRow {
+    isBackfill?: boolean;
     /** 数据库自增 id：`observed_at` 相同时的稳定排序键。 */
     id: number;
     itemId: number;
@@ -655,7 +677,7 @@ export function projectPit(
 
     // 1) 可见集 + 观测顺序推导（推导范围 = 该 item 的全部可见观测，跨期）
     const chain = deriveObservationChain(
-        rows.filter((row) => row.observedAt.getTime() <= cutoff.getTime()),
+        rows.filter((row) => !row.isBackfill && row.observedAt.getTime() <= cutoff.getTime()),
     );
 
     // 2) 推导完成后才筛目标期间；同时锁定这些行所属的 item_id
@@ -827,7 +849,8 @@ function timestamp(value: unknown): Date {
     return value instanceof Date ? value : new Date(String(value));
 }
 
-interface SnapshotDbRow {
+export interface SnapshotDbRow {
+    is_backfill: boolean;
     id: string | number;
     item_id: string | number;
     series_key: string;
@@ -843,9 +866,10 @@ interface SnapshotDbRow {
     source_ref: string;
 }
 
-function toPitRow(row: SnapshotDbRow): PitRow {
+export function toPitRow(row: SnapshotDbRow): PitRow {
     return {
         id: Number(row.id),
+        isBackfill: row.is_backfill,
         itemId: Number(row.item_id),
         seriesKey: row.series_key,
         indicator: row.indicator,
@@ -887,6 +911,7 @@ export async function queryExpectationPit(options: {
           WHERE supplier = $1
             AND indicator = $2
             AND period = $3
+            AND NOT is_backfill
             AND observed_at <= $4
           ORDER BY item_id ASC`,
         [SNAPSHOT_SUPPLIER, options.indicator, options.period, cutoffIso],
@@ -902,10 +927,11 @@ export async function queryExpectationPit(options: {
     const rowsResult = await pool.query<SnapshotDbRow>(
         `SELECT id, item_id, series_key, indicator, period, observed_at,
                 public_date, forecast_value, actual_value, revised_value, previous_value,
-                unit, source_ref
+                unit, source_ref, is_backfill
            FROM macro_expectation_snapshots
           WHERE supplier = $1
             AND item_id = ANY($2::bigint[])
+            AND NOT is_backfill
             AND observed_at <= $3
           ORDER BY observed_at ASC, id ASC`,
         [SNAPSHOT_SUPPLIER, itemIds, cutoffIso],

@@ -14,7 +14,7 @@
  *   node --import tsx scripts/capture-macro-snapshot.ts --tag pre --date 2027-01-09 --dry-run
  *
  * 前置：
- *   1) 041_macro_expectation_snapshots.sql 已执行；
+ *   1) 041、042、045 已执行；
  *   2) 环境变量 MACRO_SNAPSHOT_WRITE=1（默认关；关着时加 --force 才写，
  *      避免在「已回滚」状态下误写）。
  *
@@ -31,6 +31,7 @@ import {
     buildSnapshotRows,
     captureSnapshots,
     isSnapshotWriteEnabled,
+    isValidCalendarDate,
     queryExpectationPit,
 } from '../src/modules/causal/macroSnapshotService';
 
@@ -69,7 +70,7 @@ function parseArgs(argv: string[]): Options {
             options.tag = tag;
         } else if (arg === '--date') {
             const date = next().trim();
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('--date 需为 YYYY-MM-DD');
+            if (!isValidCalendarDate(date)) throw new Error('--date 需为 YYYY-MM-DD');
             options.date = date;
         } else if (arg === '--out-dir') options.outDir = next();
         else if (arg === '--dry-run') options.dryRun = true;
@@ -143,7 +144,10 @@ async function main(): Promise<void> {
         return;
     }
 
-    const captured = await captureSnapshots({ start, end });
+    // 手工补采和回抓过去日期不能进入历史回放。仅当天 pre/post 留作实时验收。
+    const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+    const isBackfill = options.tag === 'manual' || start !== today;
+    const captured = await captureSnapshots({ start, end, isBackfill });
     const observedAt = new Date(captured.observedAt);
 
     fs.mkdirSync(options.outDir, { recursive: true });
@@ -158,6 +162,7 @@ async function main(): Promise<void> {
             {
                 captured_at: captured.observedAt,
                 batch_id: captured.batchId,
+                is_backfill: isBackfill,
                 tag: options.tag,
                 indicator: options.indicator,
                 window: { start, end },
@@ -190,6 +195,7 @@ async function main(): Promise<void> {
             {
                 tag: options.tag,
                 batch_id: captured.batchId,
+                is_backfill: isBackfill,
                 observed_at: captured.observedAt,
                 candidate_rows: captured.candidateRows,
                 written: captured.written,
