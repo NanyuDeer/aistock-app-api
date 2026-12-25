@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
-import { signJwt } from '../../shared/utils/jwt';
+import { signJwt, JWT_TTL_SECONDS } from '../../shared/utils/jwt';
 import { createResponse } from '../../shared/utils/response';
 import { CacheService } from '../../shared/utils/CacheService';
 import pool from '../../core/db';
@@ -207,7 +207,7 @@ export class ScanLoginController {
             }
 
             const now = Math.floor(Date.now() / 1000);
-            const exp = now + 7 * 24 * 3600;
+            const exp = now + JWT_TTL_SECONDS;
 
             try {
                 // 先 UPSERT 用户并取回不可变主键 id（统一账户模型），再签发携带 id 的 JWT
@@ -234,7 +234,7 @@ export class ScanLoginController {
                     status: 'confirmed',
                     openid,
                     jwt,
-                    expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+                    expiresAt: new Date(Date.now() + JWT_TTL_SECONDS * 1000),
                 });
             }
 
@@ -299,7 +299,7 @@ export class ScanLoginController {
                 'HttpOnly',
                 'Secure',
                 'SameSite=Lax',
-                `Max-Age=${7 * 24 * 3600}`,
+                `Max-Age=${JWT_TTL_SECONDS}`,
             ];
             if (process.env.COOKIE_DOMAIN) {
                 cookieParts.push(`Domain=${process.env.COOKIE_DOMAIN}`);

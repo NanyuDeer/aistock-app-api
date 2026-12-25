@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
-import { signJwt, verifyJwt } from '../../shared/utils/jwt';
+import { signJwt, verifyJwt, JWT_TTL_SECONDS, type JwtPayload } from '../../shared/utils/jwt';
 import { createResponse } from '../../shared/utils/response';
-import { extractTokenFromRequest, revokeToken } from '../../shared/utils/tokenBlacklist';
+import { extractTokenFromRequest, isTokenRevoked, revokeToken, REVOKED_MESSAGE } from '../../shared/utils/tokenBlacklist';
 import pool from '../../core/db';
 // 注意：微信 API 调用必须使用原生 fetch，不能用 sessionFetch（自定义 https.Agent keepAlive），
 // 否则微信服务器会返回 HTTP 412 Precondition Failed。详见 project_memory.md。
@@ -73,7 +73,7 @@ export class AuthController {
             AuthController.log('callback', '✅ 写入成功', { id });
 
             const now = Math.floor(Date.now() / 1000);
-            const exp = now + 7 * 24 * 3600;
+            const exp = now + JWT_TTL_SECONDS;
             AuthController.log('callback', '④ 签发 JWT', { id, openid, iat: now, exp });
             const jwt = signJwt({ id, openid, nickname, iat: now, exp }, process.env.JWT_SECRET!);
             AuthController.log('callback', '✅ JWT 签发成功');
@@ -88,7 +88,7 @@ export class AuthController {
                 'HttpOnly',
                 'Secure',
                 'SameSite=Lax',
-                `Max-Age=${7 * 24 * 3600}`,
+                `Max-Age=${JWT_TTL_SECONDS}`,
             ];
             if (process.env.COOKIE_DOMAIN) {
                 cookieParts.push(`Domain=${process.env.COOKIE_DOMAIN}`);
@@ -160,6 +160,60 @@ export class AuthController {
         res.setHeader('Set-Cookie', cookieParts.join('; '));
     }
 
+    /** 种 httpOnly 登录 Cookie（与 SmsAuth/EmailAuth/PasswordAuth/ScanLogin 一致） */
+    private static setAuthCookie(res: Response, token: string): void {
+        const cookieParts = [
+            `token=${token}`, 'Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax',
+            `Max-Age=${JWT_TTL_SECONDS}`,
+        ];
+        if (process.env.COOKIE_DOMAIN) cookieParts.push(`Domain=${process.env.COOKIE_DOMAIN}`);
+        res.setHeader('Set-Cookie', cookieParts.join('; '));
+    }
+
+    /**
+     * POST /api/auth/refresh —— 滑动续期（2026-12-24）
+     *
+     * 当前 token 仍有效（未过期、未撤销）时签发新 JWT：
+     * - 保留 id / openid / nickname 身份字段，生成新 jti（撤销仍按单凭证锚点）；
+     * - iat/exp 重置为 now + JWT_TTL_SECONDS（30 天）；
+     * - 旧 token 不做黑名单撤销（并发在途请求可能仍携带旧 token，撤销会让它们误 401），
+     *   旧 token 自然过期。
+     * 无效/过期/已撤销 → 401（前端据此清本地登录态）。
+     */
+    static async refresh(req: Request, res: Response, _next: NextFunction): Promise<void> {
+        const token = extractTokenFromRequest(req);
+        if (!token) {
+            createResponse(res, 401, '未登录');
+            return;
+        }
+        const payload = verifyJwt(token, process.env.JWT_SECRET!);
+        if (!payload) {
+            createResponse(res, 401, 'token 无效或已过期');
+            return;
+        }
+        if (await isTokenRevoked(payload.jti)) {
+            createResponse(res, 401, REVOKED_MESSAGE);
+            return;
+        }
+
+        const now = Math.floor(Date.now() / 1000);
+        const exp = now + JWT_TTL_SECONDS;
+        const nextPayload: JwtPayload = {
+            ...(payload.id ? { id: payload.id } : {}),
+            openid: payload.openid,
+            ...(payload.nickname ? { nickname: payload.nickname } : {}),
+            iat: now,
+            exp,
+        };
+        const nextToken = signJwt(nextPayload, process.env.JWT_SECRET!);
+        AuthController.setAuthCookie(res, nextToken);
+        AuthController.log('refresh', '续签成功', { openid: payload.openid, exp });
+        createResponse(res, 200, 'success', {
+            token: nextToken,
+            expiresAt: new Date(exp * 1000).toISOString(),
+        });
+    }
+
     /**
      * App 端微信登录（uni.login → code → 换取用户信息 → 签发 JWT）
      * 与网页 OAuth callback 不同，这里返回 JSON 而非 302 跳转。
@@ -200,7 +254,7 @@ export class AuthController {
 
             // ④ 签发 JWT（payload 携带 id 统一账户主键 + openid 兼容旧关联）
             const now = Math.floor(Date.now() / 1000);
-            const exp = now + 7 * 24 * 3600;
+            const exp = now + JWT_TTL_SECONDS;
             const jwt = signJwt({ id, openid, nickname, iat: now, exp }, process.env.JWT_SECRET!);
             AuthController.log('appWxLogin', '✅ JWT 签发成功', { id });
 

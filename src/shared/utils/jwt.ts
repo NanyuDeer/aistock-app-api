@@ -1,5 +1,13 @@
 import crypto from 'crypto';
 
+/**
+ * 登录 JWT 有效期（秒）：30 天。
+ * 原为 7 天，固定过期且无续期机制导致活跃用户也会周期性掉登录；
+ * 2026-12-24 起改为 30 天 + 滑动续期（POST /api/auth/refresh，见 AuthController.refresh）。
+ * 所有签发点 / Cookie Max-Age / 黑名单 TTL 上限统一引用此常量。
+ */
+export const JWT_TTL_SECONDS = 30 * 24 * 3600;
+
 function base64UrlEncode(buffer: Buffer): string {
     return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

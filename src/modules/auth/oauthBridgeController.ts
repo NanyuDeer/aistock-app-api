@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { createResponse } from '../../shared/utils/response';
+import { JWT_TTL_SECONDS } from '../../shared/utils/jwt';
 import pool from '../../core/db';
 
 /**
@@ -53,7 +54,7 @@ export class OAuthBridgeController {
             return;
         }
 
-        const expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000);
+        const expiresAt = new Date(Date.now() + JWT_TTL_SECONDS * 1000);
         try {
             await pool.query(
                 `INSERT INTO scan_login_states (state, status, openid, jwt, expires_at)

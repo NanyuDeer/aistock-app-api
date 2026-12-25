@@ -11,9 +11,10 @@
  */
 import type { Request } from 'express';
 import { CacheService, TOKEN_BLACKLIST_PREFIX } from './CacheService';
-import type { JwtPayload } from './jwt';
+import { JWT_TTL_SECONDS, type JwtPayload } from './jwt';
 
-const MAX_BLACKLIST_TTL_SECONDS = 7 * 24 * 3600;
+// 必须 >= JWT 有效期，否则登出后的 token 会在黑名单过期后“复活”（仍能用到 JWT 自然过期）
+const MAX_BLACKLIST_TTL_SECONDS = JWT_TTL_SECONDS;
 
 export interface RevokeResult {
     ok: boolean;
@@ -29,7 +30,7 @@ export interface BlacklistEntry {
 export const REVOKED_MESSAGE = '凭证已失效，请重新登录';
 
 /**
- * 撤销单个凭证：写黑名单，TTL = token 剩余寿命（clamp [1, 7 天]）。
+ * 撤销单个凭证：写黑名单，TTL = token 剩余寿命（clamp [1, JWT_TTL_SECONDS]）。
  * 无 jti（在途旧 token）→ { ok: false, persisted: false }，调用方走 legacy 分支（不拒绝）。
  */
 export async function revokeToken(payload: JwtPayload): Promise<RevokeResult> {

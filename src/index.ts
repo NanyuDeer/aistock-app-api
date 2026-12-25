@@ -266,6 +266,8 @@ app.get('/api/auth/wechat/login/scan', (req, res, next) => ScanLoginController.g
 app.get('/api/auth/wechat/login/scan/poll', (req, res, next) => ScanLoginController.poll(req, res, next));
 app.post('/api/auth/wx-login', (req, res, next) => AuthController.appWxLogin(req, res, next));
 app.post('/api/auth/logout', (req, res, next) => AuthController.logout(req, res, next));
+// 滑动续期（2026-12-24）：有效 token 换发新 token（30 天），App 启动/回前台校验成功后调用
+app.post('/api/auth/refresh', (req, res, next) => AuthController.refresh(req, res, next));
 // 短信验证码登录 + 双向绑定（统一账户模型，2026-08-25）
 app.post('/api/auth/sms/send', (req, res, next) => SmsAuthController.sendSms(req, res, next));
 app.post('/api/auth/sms/login', (req, res, next) => SmsAuthController.smsLogin(req, res, next));

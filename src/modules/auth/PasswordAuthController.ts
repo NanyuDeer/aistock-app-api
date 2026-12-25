@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { signJwt } from '../../shared/utils/jwt';
+import { signJwt, JWT_TTL_SECONDS } from '../../shared/utils/jwt';
 import { createResponse } from '../../shared/utils/response';
 import pool from '../../core/db';
 import { consumeCode, isValidMainlandPhone } from '../../core/sms/smsCodeStore';
@@ -53,7 +53,7 @@ export class PasswordAuthController {
     }
 
     private static setAuthCookie(res: Response, token: string): void {
-        const cookieParts = [`token=${token}`, 'Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax', `Max-Age=${7 * 24 * 3600}`];
+        const cookieParts = [`token=${token}`, 'Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax', `Max-Age=${JWT_TTL_SECONDS}`];
         if (process.env.COOKIE_DOMAIN) cookieParts.push(`Domain=${process.env.COOKIE_DOMAIN}`);
         res.setHeader('Set-Cookie', cookieParts.join('; '));
     }
@@ -69,7 +69,7 @@ export class PasswordAuthController {
 
     private static issueToken(res: Response, row: UserRow): string {
         const now = Math.floor(Date.now() / 1000);
-        const exp = now + 7 * 24 * 3600;
+        const exp = now + JWT_TTL_SECONDS;
         // JwtPayload.openid 为必填；密码/手机号账号无 openid，签空串
         const token = signJwt(
             { id: row.id, openid: row.openid ?? '', nickname: row.nickname ?? '', iat: now, exp },

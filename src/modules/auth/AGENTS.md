@@ -11,6 +11,7 @@
 - `POST /api/auth/oauth/store` — 「分享到微信再授权」：H5 网页授权成功后按 state 回传 token（OAuthBridgeController）
 - `GET /api/auth/oauth/result` — 「分享到微信再授权」：App 轮询领取 token（OAuthBridgeController）
 - `POST /api/auth/logout` — 登出
+- `POST /api/auth/refresh` — 滑动续期（2026-12-24）：当前 token 有效且未撤销时签发新 JWT（保留 id/openid/nickname、新 jti、30 天有效期）；无 token / 无效 / 过期 / 已撤销 → 401；旧 token 不写黑名单（并发在途请求仍可能携带）自然过期
 - `POST /api/auth/sms/send` — 发送短信验证码
 - `POST /api/auth/sms/login` — 短信验证码登录
 - `POST /api/auth/bind/phone` — 绑定手机号
@@ -54,6 +55,7 @@
 
 ## 开发注意事项
 - JWT 签发需要 `JWT_SECRET` 环境变量
+- JWT 有效期统一常量 `JWT_TTL_SECONDS`（`shared/utils/jwt.ts`，2026-12-24 起 30 天；原 7 天）：所有签发点 exp、Cookie Max-Age、`tokenBlacklist.MAX_BLACKLIST_TTL_SECONDS` 上限均引用该常量，禁止再写死 `7 * 24 * 3600`（否则登出黑名单 7 天过期后 30 天 token 会“复活”）
 - 扫码登录使用微信临时二维码
 - 飞书绑定需要 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`
 - **微信 API 调用必须使用原生 `fetch`**，禁止用 `sessionFetch`（自定义 https.Agent keepAlive 会导致 HTTP 412）

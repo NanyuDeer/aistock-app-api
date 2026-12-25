@@ -11,7 +11,7 @@
  * 仅 test 环境放行固定测试码 SMS_DEV_TEST_CODE（登录/绑定校验共用）。
  */
 import { Request, Response, NextFunction } from 'express';
-import { signJwt, verifyJwt } from '../../shared/utils/jwt';
+import { signJwt, verifyJwt, JWT_TTL_SECONDS } from '../../shared/utils/jwt';
 import { createResponse } from '../../shared/utils/response';
 import { extractTokenFromRequest, isTokenRevoked, REVOKED_MESSAGE } from '../../shared/utils/tokenBlacklist';
 import pool from '../../core/db';
@@ -36,7 +36,7 @@ export class SmsAuthController {
             'HttpOnly',
             'Secure',
             'SameSite=Lax',
-            `Max-Age=${7 * 24 * 3600}`,
+            `Max-Age=${JWT_TTL_SECONDS}`,
         ];
         if (process.env.COOKIE_DOMAIN) cookieParts.push(`Domain=${process.env.COOKIE_DOMAIN}`);
         res.setHeader('Set-Cookie', cookieParts.join('; '));
@@ -134,7 +134,7 @@ export class SmsAuthController {
         }
 
         const now = Math.floor(Date.now() / 1000);
-        const exp = now + 7 * 24 * 3600;
+        const exp = now + JWT_TTL_SECONDS;
         const token = signJwt(
             { id: row.id, openid: row.openid ?? '', nickname: row.nickname ?? '', iat: now, exp },
             process.env.JWT_SECRET!,
