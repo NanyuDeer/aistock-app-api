@@ -65,6 +65,7 @@ export async function readMacroDynamics(cutoff: Date, n = 3, live = false) {
         return [{
             indicator, name, period: latest.period, unit: latest.unit, previous: latest.previous,
             forecast: latest.forecast, actual: latest.actual, importance: entries[0].importance,
+            publicDate: latest.publicDate?.toISOString() ?? null,
             observedAt: latest.observedAt.toISOString(), isBackfill: latest.isBackfill === true,
             ...deriveDynamics(rows, n),
         }];
