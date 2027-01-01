@@ -229,6 +229,8 @@ describe('GET /api/macro/expectations', () => {
         assert.equal(past.status, 200);
         assert.equal(first(past).gap, 0);
         assert.equal(first(past).isBackfill, false);
+        assert.equal(first(past).publicDate, ROW.public_date.toISOString());
+        assert.equal(first(past).observedAt, ROW.observed_at.toISOString());
         assert.equal(calls[1][1], ROW.observed_at.toISOString());
         assert.equal(calls[1][4], 4);
     });
